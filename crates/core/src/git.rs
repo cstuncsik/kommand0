@@ -841,24 +841,20 @@ fn other_remote(repo_dir: &str) -> Option<String> {
 /// Whether a branch name is safe to interpolate into a refspec or hand to
 /// `git worktree add`. Shared by the issue resolver (names come from the remote),
 /// [`crate::cleanup_merged_workspace`] (names come from state, possibly
-/// adopted), [`needs_fetch`] and [`ensure_branch_fetched`] (names typed by the
-/// user), and `worktree::widen_origin_fetch`, which relies on the `HEAD`
-/// rejection to never write a `HEAD*` refspec. Not a full `git
-/// check-ref-format`: the point is that everything reaching a refspec, a
-/// `-`-leading argv slot or `create_worktree_from_branch` is boring. A `-evil`
-/// branch name really does create a junk tracking ref, and `refs/heads/a..b`
-/// REINTERPRETS as a range.
+/// adopted) and [`is_origin_fetchable`], which adds the origin-only rule on
+/// top. Not a full `git check-ref-format`: the point is that everything
+/// reaching a refspec, a `-`-leading argv slot or `create_worktree_from_branch`
+/// is boring. A `-evil` branch name really does create a junk tracking ref, and
+/// `refs/heads/a..b` REINTERPRETS as a range.
 pub(crate) fn is_valid_branch_name(branch: &str) -> bool {
     // `HEAD` is the dangerous one: fetching `+refs/heads/HEAD:refs/remotes/origin/HEAD`
     // writes THROUGH the `refs/remotes/origin/HEAD` symref, so local
     // `origin/<default>` silently moves to that branch's commit and every
     // ahead/behind and default-branch diff is skewed until the next full fetch.
-    // git itself refuses to create it, so only the API can. Any case: on a
-    // case-insensitive filesystem `refs/remotes/origin/head` IS that symref.
-    // `@` git WILL create, but it is rev-parse shorthand for HEAD, so refuse it
-    // here too.
+    // git itself refuses to create it, so only the API can. `@` git WILL create,
+    // but it is rev-parse shorthand for HEAD, so refuse it here too.
     !(branch.is_empty()
-        || branch.eq_ignore_ascii_case("HEAD")
+        || branch == "HEAD"
         || branch == "@"
         || branch.starts_with('-')
         || branch.starts_with('/')
@@ -945,12 +941,15 @@ pub(crate) fn shell_quote(s: &str) -> String {
 /// non-interactive, without tags. Explicit refspec: a bare `git fetch origin
 /// <branch>` leaves the tracking ref to the configured refspec, and a STALE
 /// tracking ref passes `verify_ref` and silently yields a worktree behind
-/// origin.
+/// origin. A name [`is_origin_fetchable`] rejects is refused before git runs.
 pub(crate) fn fetch_origin_branch(
     repo_dir: &str,
     branch: &str,
     gh_bin: &str,
 ) -> Result<(), String> {
+    if !is_origin_fetchable(branch) {
+        return Err(format!("couldn't fetch {branch} from origin: not a fetchable branch name"));
+    }
     let refspec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
     let helper = format!("credential.helper=!{} auth git-credential", shell_quote(gh_bin));
     let spawned = Command::new("git")
@@ -997,16 +996,28 @@ pub(crate) fn fetch_origin_branch(
     }
 }
 
+/// Whether `branch` may live under `refs/remotes/origin/`: a valid branch name
+/// that isn't `HEAD` in any case. On a case-insensitive filesystem (APFS)
+/// `refs/remotes/origin/head` IS the `origin/HEAD` symref file, so fetching
+/// `head` writes through it and moves `origin/<default>`, and resolving `head`
+/// reads origin's default branch. Used by [`fetch_origin_branch`],
+/// [`origin_branch_name`] and the worktree resolver and widening. Cleanup keeps
+/// git's own rule ([`is_valid_branch_name`]), so a local `head` still deletes.
+pub(crate) fn is_origin_fetchable(branch: &str) -> bool {
+    is_valid_branch_name(branch) && !branch.eq_ignore_ascii_case("HEAD")
+}
+
 /// The origin branch a typed ref names: `x` for `x` or `origin/x`, `None` when
-/// that isn't a valid branch name.
+/// that can't be fetched from origin ([`is_origin_fetchable`]).
 pub fn origin_branch_name(branch: &str) -> Option<&str> {
     let name = branch.strip_prefix("origin/").unwrap_or(branch);
-    is_valid_branch_name(name).then_some(name)
+    is_origin_fetchable(name).then_some(name)
 }
 
 /// Whether [`ensure_branch_fetched`] would go to the network for `branch`: a
 /// repo root where it doesn't resolve locally, and a name worth asking origin
-/// for. Anything else is left to the create, which fails it.
+/// for. A non-repo dir or an invalid name is left to the create, which fails
+/// it.
 pub fn needs_fetch(repo_dir: &str, branch: &str) -> bool {
     crate::worktree::is_git_repo(repo_dir)
         && !crate::worktree::branch_ref_exists(repo_dir, branch)
@@ -1014,16 +1025,17 @@ pub fn needs_fetch(repo_dir: &str, branch: &str) -> bool {
 }
 
 /// Make `branch` (as typed: `x` or `origin/x`) resolvable by
-/// `create_worktree_from_branch`. A ref that already resolves locally is left
-/// alone, with no network call. Otherwise `x` is fetched from origin into
+/// `create_worktree_from_branch`. An invalid name is refused before anything
+/// else; a valid ref that already resolves locally is left alone, with no
+/// network call. Otherwise `x` is fetched from origin into
 /// `refs/remotes/origin/x`. Network on a miss: call it off the UI thread.
 pub fn ensure_branch_fetched(repo_dir: &str, branch: &str) -> Result<(), String> {
     // A non-repo subdir would otherwise walk up into a parent repo.
     if !crate::worktree::is_git_repo(repo_dir) {
         return Err(format!("{repo_dir} is not a git repository"));
     }
-    // Before the local lookup: on a case-insensitive filesystem `head`
-    // "resolves" through the `origin/HEAD` symref.
+    // Before the local lookup: a `head` alias "resolves" through the
+    // `origin/HEAD` symref.
     let Some(name) = origin_branch_name(branch) else {
         return Err(format!("branch not found: {branch}"));
     };
@@ -1829,9 +1841,6 @@ pub(crate) mod tests {
             // Fetching `+refs/heads/HEAD:refs/remotes/origin/HEAD` writes
             // THROUGH the symref and moves local `origin/<default>`.
             ("HEAD", false),
-            // On a case-insensitive filesystem `head` IS the `HEAD` symref.
-            ("head", false),
-            ("Head", false),
             ("@", false),
             ("-evil", false),
             ("a..b", false),
@@ -2405,6 +2414,28 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_head_alias_never_resolves_to_a_tracking_branch() {
+        // `origin/HEAD` (and on macOS `head`) resolves through the symref, and
+        // would silently check out origin's default branch as a new `HEAD`.
+        let tmp = TempDir::new().unwrap();
+        let (_origin, clone) = issue_fixture(tmp.path());
+        match crate::worktree::create_worktree_from_branch(
+            clone.to_str().unwrap(),
+            "repo",
+            "ws",
+            &tmp.path().join("state"),
+            "origin/HEAD",
+        ) {
+            crate::worktree::WorktreeResult::Fallback { reason } => {
+                assert_eq!(reason, "branch not found: origin/HEAD")
+            }
+            crate::worktree::WorktreeResult::Created { branch_name, .. } => {
+                panic!("checked out {branch_name}")
+            }
+        }
+    }
+
+    #[test]
     fn ensure_branch_fetched_refuses_a_subdirectory_of_a_repo() {
         // A subdir would otherwise resolve, and fetch, in the repo above it.
         let tmp = TempDir::new().unwrap();
@@ -2421,15 +2452,28 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn only_a_name_unlike_head_is_fetchable_from_origin() {
+        let cases = [("main", true), ("HEADer", true), ("HEAD", false), ("head", false), ("Head", false)];
+        for (input, want) in cases {
+            assert_eq!(is_origin_fetchable(input), want, "{input:?}");
+        }
+    }
+
+    #[test]
     fn ensure_branch_fetched_refuses_a_branch_named_head() {
         // On a case-insensitive filesystem fetching `head` writes through the
-        // `origin/HEAD` symref and moves `origin/main`.
+        // `origin/HEAD` symref and moves `origin/main`. The alias makes the same
+        // true on any filesystem.
         let tmp = TempDir::new().unwrap();
         let (origin, clone) = issue_fixture(tmp.path());
         git(&origin, &["branch", "head", "HEAD"]);
+        git(&clone, &["symbolic-ref", "refs/remotes/origin/head", "refs/remotes/origin/main"]);
         let main = rev_parse(&clone, "refs/remotes/origin/main");
-        let err = ensure_branch_fetched(clone.to_str().unwrap(), "head").unwrap_err();
+        let dir = clone.to_str().unwrap();
+        let err = ensure_branch_fetched(dir, "head").unwrap_err();
         assert_eq!(err, "branch not found: head");
+        // The issue path's fetch refuses it too, before running git.
+        assert!(fetch_origin_branch(dir, "head", "gh").is_err());
         assert_eq!(rev_parse(&clone, "refs/remotes/origin/main"), main);
     }
 

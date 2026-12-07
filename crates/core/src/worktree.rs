@@ -391,22 +391,23 @@ enum BranchRef {
 
 /// Resolve `branch_ref` from local refs alone (no network), in order:
 /// `refs/heads/<r>`, `refs/remotes/<r>` (local = `r` minus its first segment),
-/// `refs/remotes/origin/<r>`.
+/// `refs/remotes/origin/<r>`. A tracking ref whose local name is `HEAD` in any
+/// case is no branch: it resolves through the `origin/HEAD` symref (see
+/// [`crate::git::is_origin_fetchable`]).
 fn resolve_branch_ref(repo_path: &str, branch_ref: &str) -> Option<BranchRef> {
     if verify_ref(repo_path, &format!("refs/heads/{branch_ref}")) {
-        Some(BranchRef::Local(branch_ref.to_string()))
-    } else if verify_ref(repo_path, &format!("refs/remotes/{branch_ref}")) {
-        // e.g. "origin/feat/x" -> local "feat/x"
-        let local = branch_ref.split_once('/').map(|(_, r)| r).unwrap_or(branch_ref).to_string();
-        Some(BranchRef::Track { local, upstream: branch_ref.to_string() })
-    } else if verify_ref(repo_path, &format!("refs/remotes/origin/{branch_ref}")) {
-        Some(BranchRef::Track {
-            local: branch_ref.to_string(),
-            upstream: format!("origin/{branch_ref}"),
-        })
-    } else {
-        None
+        return Some(BranchRef::Local(branch_ref.to_string()));
     }
+    let (local, upstream) = if verify_ref(repo_path, &format!("refs/remotes/{branch_ref}")) {
+        // e.g. "origin/feat/x" -> local "feat/x"
+        let local = branch_ref.split_once('/').map(|(_, r)| r).unwrap_or(branch_ref);
+        (local.to_string(), branch_ref.to_string())
+    } else if verify_ref(repo_path, &format!("refs/remotes/origin/{branch_ref}")) {
+        (branch_ref.to_string(), format!("origin/{branch_ref}"))
+    } else {
+        return None;
+    };
+    crate::git::is_origin_fetchable(&local).then_some(BranchRef::Track { local, upstream })
 }
 
 /// Whether `create_worktree_from_branch` can check `branch_ref` out without a fetch.
@@ -451,9 +452,8 @@ fn origin_fetches(repo_dir: &str, branch: &str) -> bool {
 /// Best-effort: a failure is logged and the checkout's own error is the one
 /// worth showing.
 fn widen_origin_fetch(repo_dir: &str, branch: &str) {
-    // `HEAD` resolves through the `origin/HEAD` symref, and a `HEAD*` refspec
-    // would write through it.
-    if !crate::git::is_valid_branch_name(branch) || origin_fetches(repo_dir, branch) {
+    // A `HEAD*` refspec would write through the `origin/HEAD` symref.
+    if !crate::git::is_origin_fetchable(branch) || origin_fetches(repo_dir, branch) {
         return;
     }
     match Command::new("git")

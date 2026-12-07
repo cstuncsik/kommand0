@@ -1506,6 +1506,15 @@ mod tests {
     }
 
     #[test]
+    fn a_branch_named_head_is_not_malformed() {
+        // Cleanup keeps git's own rule: only the exact `HEAD` is refused.
+        let tmp = TempDir::new().unwrap();
+        init_repo(tmp.path());
+        let refused = refuse_branch_delete(tmp.path().to_str().unwrap(), "head", &[]);
+        assert!(!matches!(refused, Err(BranchRefusal::Malformed)));
+    }
+
+    #[test]
     fn cleanup_removes_a_merged_worktree_and_its_branch() {
         // A workspace's own branch, one kommand0 didn't name (adopted via
         // --branch / the checkout offer), and a pre-0.11 `kommand0/` one.
