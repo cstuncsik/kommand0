@@ -586,6 +586,7 @@ pub fn remove_worktree(repo_path: &str, worktree_path: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git::tests::fetch_specs;
     use std::process::Command;
     use tempfile::TempDir;
 
@@ -1005,14 +1006,6 @@ mod tests {
         repo
     }
 
-    fn fetch_specs(rp: &str) -> Vec<String> {
-        let out = Command::new("git")
-            .args(["-C", rp, "config", "--get-all", "remote.origin.fetch"])
-            .output()
-            .unwrap();
-        String::from_utf8_lossy(&out.stdout).lines().map(str::to_string).collect()
-    }
-
     #[test]
     fn widening_adds_one_glob_per_branch() {
         let repo = single_branch_remote();
@@ -1022,7 +1015,7 @@ mod tests {
         // Already covered by the `feat*` glob.
         widen_origin_fetch(rp, "feature");
         assert_eq!(
-            fetch_specs(rp),
+            fetch_specs(repo.path()),
             ["+refs/heads/main:refs/remotes/origin/main", "+refs/heads/feat*:refs/remotes/origin/feat*"]
         );
     }
@@ -1032,7 +1025,32 @@ mod tests {
         let repo = single_branch_remote();
         let rp = repo.path().to_str().unwrap();
         widen_origin_fetch(rp, "HEAD");
-        assert_eq!(fetch_specs(rp), ["+refs/heads/main:refs/remotes/origin/main"]);
+        assert_eq!(fetch_specs(repo.path()), ["+refs/heads/main:refs/remotes/origin/main"]);
+    }
+
+    #[test]
+    fn a_checkout_widens_only_for_origin() {
+        let repo = single_branch_remote();
+        let rp = repo.path().to_str().unwrap();
+        let git = |args: &[&str]| Command::new("git").args(["-C", rp]).args(args).output().unwrap();
+        let before = fetch_specs(repo.path());
+        let base = TempDir::new().unwrap();
+
+        // A local `x` already exists, so the checkout fails: no config write
+        // for a doomed create.
+        git(&["update-ref", "refs/remotes/origin/x", "HEAD"]);
+        git(&["branch", "x"]);
+        match create_worktree_from_branch(rp, "r1", "ws1", base.path(), "origin/x") {
+            WorktreeResult::Fallback { reason } => assert!(reason.contains("already exists"), "{reason}"),
+            WorktreeResult::Created { .. } => panic!("a local x must block the checkout"),
+        }
+        assert_eq!(fetch_specs(repo.path()), before);
+
+        // Another remote's branch is no business of origin's refspecs.
+        git(&["remote", "add", "upstream", rp]);
+        git(&["update-ref", "refs/remotes/upstream/y", "HEAD"]);
+        let _ = create_worktree_from_branch(rp, "r1", "ws2", base.path(), "upstream/y");
+        assert_eq!(fetch_specs(repo.path()), before);
     }
 
     // --- worktree file copy --------------------------------------------------

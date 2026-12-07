@@ -2238,8 +2238,8 @@ pub(crate) mod tests {
         (origin, clone)
     }
 
-    /// The clone's `remote.origin.fetch` refspecs.
-    fn fetch_specs(dir: &Path) -> Vec<String> {
+    /// The repo's `remote.origin.fetch` refspecs.
+    pub(crate) fn fetch_specs(dir: &Path) -> Vec<String> {
         let out = Command::new("git")
             .args(["-C", dir.to_str().unwrap(), "config", "--get-all", "remote.origin.fetch"])
             .output()
