@@ -228,6 +228,7 @@ fn workspace_create_fetches_an_origin_only_branch() {
         .args(["-C", repo.to_str().unwrap(), "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "late"])
         .output()
         .unwrap();
+    assert!(late.status.success(), "commit-tree: {}", String::from_utf8_lossy(&late.stderr));
     let late = String::from_utf8_lossy(&late.stdout).trim().to_string();
     run_git(&repo, &["push", "-q", "origin", &format!("{late}:refs/heads/cat-bot/run-1")]);
     run_git(&repo, &["update-ref", "-d", "refs/remotes/origin/cat-bot/run-1"]);
@@ -255,6 +256,38 @@ fn workspace_create_fetches_an_origin_only_branch() {
         .output()
         .unwrap();
     assert_eq!(String::from_utf8_lossy(&tip.stdout).trim(), late, "checked out origin's commit");
+}
+
+#[test]
+fn workspace_create_reports_a_branch_it_cannot_check_out() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = setup(tmp.path());
+    let repo = tmp.path().join("repo");
+    let gh = tmp.path().join("gh");
+    write_stub(&gh, "#!/bin/sh\necho \"gh must not run\" >&2\nexit 99\n");
+    let env = [
+        ("KOMMAND0_GH_BIN", gh.to_str().unwrap()),
+        ("GIT_CONFIG_GLOBAL", "/dev/null"),
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+    ];
+    let before = stdout(&kmd(&state, &[], &["workspace", "status"]));
+
+    // (branch, whether it is worth a fetch)
+    for (branch, fetched) in [("ghost", true), ("a..b", false)] {
+        let out = kmd(
+            &state,
+            &env,
+            &["workspace", "create", "--repo", repo.to_str().unwrap(), "--branch", branch],
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{branch}: {err}");
+        assert_eq!(err.contains(&format!("Fetching {branch} from origin")), fetched, "{branch}: {err}");
+        if fetched {
+            assert!(err.contains(&format!("couldn't fetch {branch}")), "{branch}: {err}");
+        }
+    }
+    let after = stdout(&kmd(&state, &[], &["workspace", "status"]));
+    assert_eq!(after, before, "no workspace was created");
 }
 
 /// A tracked repo with a real branch `feat` (no matching workspace yet). Returns

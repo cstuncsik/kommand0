@@ -616,7 +616,8 @@ fn main() -> anyhow::Result<()> {
                         // first; a local hit stays offline.
                         let repo_path = state.resolve_repo(&repo)?.path.clone();
                         if kommand0_core::needs_fetch(&repo_path, &b) {
-                            eprintln!("Fetching {} from origin...", b.strip_prefix("origin/").unwrap_or(&b));
+                            let shown = kommand0_core::origin_branch_name(&b).unwrap_or(&b);
+                            eprintln!("Fetching {shown} from origin...");
                             kommand0_core::ensure_branch_fetched(&repo_path, &b)
                                 .map_err(anyhow::Error::msg)?;
                         }
