@@ -3988,10 +3988,10 @@ impl App {
         if self.issue_req != Some(req) {
             match &result {
                 Ok(b) => tracing::info!(
-                    "dropping a stale issue resolve (req {req}): branch {}",
+                    "dropping a stale lookup reply (req {req}): branch {}",
                     b.branch
                 ),
-                Err(e) => tracing::info!("dropping a stale issue resolve (req {req}): {e}"),
+                Err(e) => tracing::info!("dropping a stale lookup reply (req {req}): {e}"),
             }
             return;
         }
@@ -4007,17 +4007,18 @@ impl App {
                 // latch. Log the outcome for the same reason as above.
                 match &result {
                     Ok(b) => tracing::info!(
-                        "discarding a resolved issue branch (req {req}): {}",
+                        "discarding a lookup's branch (req {req}): {}",
                         b.branch
                     ),
-                    Err(e) => tracing::info!("discarding a failed issue resolve (req {req}): {e}"),
+                    Err(e) => tracing::info!("discarding a failed lookup (req {req}): {e}"),
                 }
                 self.modal = other;
                 return;
             }
         };
         // A branch fetch landed: create on the submitted branch, or reopen with
-        // both fields. No linked-branch notice, nothing was linked.
+        // both fields. Must stay above the linked-branch notice below: nothing
+        // was linked.
         if let Some(b) = branch {
             match result {
                 Ok(_) => self.create_from_submitted_branch(repo_id, repo_name, issue, b),
@@ -4548,10 +4549,12 @@ async fn handle_key(app: &mut App, key: KeyEvent) -> anyhow::Result<KeyOutcome> 
             // Esc during an in-flight issue resolve stops kommand0 WAITING,
             // nothing more: gh may already have created the linked branch, and
             // the next attempt adopts it through `--list` once the worker has
-            // finished (`issue_worker_started` holds the retry until then).
-            // Clearing the latch on `Consumed` too would let one stray keypress
-            // during the wait drop the real reply as stale. Scoped to the
-            // resolving modal so cancelling any OTHER modal can't reach in here.
+            // finished (`issue_worker_started` holds the retry until then). A
+            // cancelled branch fetch likewise still lands, and the next submit
+            // then resolves the branch locally. Clearing the latch on
+            // `Consumed` too would let one stray keypress during the wait drop
+            // the real reply as stale. Scoped to the resolving modal so
+            // cancelling any OTHER modal can't reach in here.
             modal::ModalResult::Cancelled => {
                 if was_resolving_issue {
                     app.issue_req = None;
@@ -6709,7 +6712,7 @@ mod key_tests {
         // origin, so it fails fast) so no real gh ever runs.
         let mut app = test_app();
         let _repo = add_real_repo(&mut app, "guardshared");
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<IssueMsg>();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<IssueMsg>();
         app.issue_tx = Some(tx);
         app.modal = add_workspace_modal_for("real", "ghost/nope");
         press(&mut app, KeyCode::Enter).await;
@@ -6722,6 +6725,36 @@ mod key_tests {
             match &app.modal {
                 modal::ModalState::AddWorkspace { error: Some(e), input, branch: b, .. } => {
                     assert!(e.contains("still running"), "{name}: says why it refused: {e}");
+                    assert_eq!(input, name);
+                    assert_eq!(b, branch);
+                }
+                _ => panic!("{name}: expected AddWorkspace reopened with an error"),
+            }
+        }
+
+        // The fetch's own reply (stale after the Esc) is what releases the guard.
+        let (req, result) = recv(&mut rx).await;
+        let err = result.clone().unwrap_err();
+        assert!(err.contains("couldn't fetch ghost/nope from origin"), "the real fetch error: {err}");
+        app.finish_issue_resolve(req, result);
+        assert!(app.issue_worker_started.is_none(), "the reply releases the guard");
+    }
+
+    #[tokio::test]
+    async fn an_invalid_branch_name_fails_without_a_fetch() {
+        for (name, branch) in [("ghost/..nope", ""), ("ws", "a..b")] {
+            let mut app = test_app();
+            let _repo = add_real_repo(&mut app, "feat");
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<IssueMsg>();
+            app.issue_tx = Some(tx);
+            app.modal = add_workspace_modal_with_branch(name, branch);
+            press(&mut app, KeyCode::Enter).await;
+
+            assert!(app.issue_req.is_none(), "{name}: no fetch in flight");
+            assert!(app.issue_worker_started.is_none(), "{name}: no worker");
+            match &app.modal {
+                modal::ModalState::AddWorkspace { error: Some(e), input, branch: b, .. } => {
+                    assert!(e.contains("branch not found"), "{name}: {e}");
                     assert_eq!(input, name);
                     assert_eq!(b, branch);
                 }

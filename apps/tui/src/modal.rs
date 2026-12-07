@@ -1277,7 +1277,7 @@ pub(crate) fn render_modal(frame: &mut ratatui::Frame, modal: &ModalState, theme
             let lines = match branch {
                 Some(b) => {
                     let r = fetch_ref(issue, b);
-                    let r = r.strip_prefix("origin/").unwrap_or(r);
+                    let r = kommand0_core::origin_branch_name(r).unwrap_or(r);
                     vec![Line::styled(
                         format!("Fetching {r} from {repo_name}'s origin."),
                         Style::default().fg(th.text),
