@@ -1,0 +1,21 @@
+crates/core/src/worktree.rs
+  s_4022f52b58bcac::t_58c8f958709867 589,1018,1028-1053
+crates/core/src/git.rs
+  s_4022f52b58bcac::t_58c8f958709867 2241-2242
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "523ce01f2cf046f97d429f4c1f9e71c3256dfd8b",
+  "prompts": {},
+  "sessions": {
+    "s_4022f52b58bcac": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "07356fcf-22aa-417d-8819-f29942864ce8",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Csaba Tuncsik <csaba.tuncsik@gmail.com>"
+    }
+  }
+}
