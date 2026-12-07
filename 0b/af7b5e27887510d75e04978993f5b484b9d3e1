@@ -1,0 +1,19 @@
+CLAUDE.md
+  s_4022f52b58bcac::t_0e0209d2e9083a 53-55
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "0baf7b5e27887510d75e04978993f5b484b9d3e1",
+  "prompts": {},
+  "sessions": {
+    "s_4022f52b58bcac": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "07356fcf-22aa-417d-8819-f29942864ce8",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Csaba Tuncsik <csaba.tuncsik@gmail.com>"
+    }
+  }
+}
