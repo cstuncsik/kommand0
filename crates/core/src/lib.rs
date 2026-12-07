@@ -18,7 +18,8 @@ pub use codex::{codex_sessions_dir, latest_codex_rollout};
 pub use config::Config;
 pub use git::{
     BranchStatus, FileDiff, IssueBranch, PrChecks, PrReview, PrState, PrStatus, branch_status,
-    diff_files_vs_default_branch, is_issue_ref, issue_branch, pr_statuses,
+    diff_files_vs_default_branch, ensure_branch_fetched, is_issue_ref, issue_branch, needs_fetch,
+    pr_statuses,
 };
 pub use id::generate_id;
 pub use repo::{RepoEntry, run_git_status};
@@ -1576,7 +1577,8 @@ impl AppState {
 
     /// Create a workspace whose worktree checks out an EXISTING branch (local or
     /// a remote `origin/…` ref) instead of forking a new one. The name defaults
-    /// to a path-safe form of the branch when omitted.
+    /// to a path-safe form of the branch when omitted. Network-free: run
+    /// [`ensure_branch_fetched`] first for a branch that may exist only on origin.
     pub fn create_workspace_from_branch(
         &mut self,
         name: Option<&str>,

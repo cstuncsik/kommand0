@@ -19,7 +19,7 @@ pub enum WorktreeResult {
 }
 
 /// Check if a path is a git repository.
-fn is_git_repo(repo_path: &str) -> bool {
+pub(crate) fn is_git_repo(repo_path: &str) -> bool {
     Path::new(repo_path).join(".git").exists()
 }
 
@@ -381,6 +381,93 @@ fn copy_recursive(src: &Path, dest: &Path) -> std::io::Result<()> {
     }
 }
 
+/// How `create_worktree_from_branch` checks a branch ref out.
+enum BranchRef {
+    /// An existing local branch, checked out as-is.
+    Local(String),
+    /// A remote-tracking ref: a new local branch `local` tracking `upstream`.
+    Track { local: String, upstream: String },
+}
+
+/// Resolve `branch_ref` from local refs alone (no network), in order:
+/// `refs/heads/<r>`, `refs/remotes/<r>` (local = `r` minus its first segment),
+/// `refs/remotes/origin/<r>`.
+fn resolve_branch_ref(repo_path: &str, branch_ref: &str) -> Option<BranchRef> {
+    if verify_ref(repo_path, &format!("refs/heads/{branch_ref}")) {
+        Some(BranchRef::Local(branch_ref.to_string()))
+    } else if verify_ref(repo_path, &format!("refs/remotes/{branch_ref}")) {
+        // e.g. "origin/feat/x" -> local "feat/x"
+        let local = branch_ref.split_once('/').map(|(_, r)| r).unwrap_or(branch_ref).to_string();
+        Some(BranchRef::Track { local, upstream: branch_ref.to_string() })
+    } else if verify_ref(repo_path, &format!("refs/remotes/origin/{branch_ref}")) {
+        Some(BranchRef::Track {
+            local: branch_ref.to_string(),
+            upstream: format!("origin/{branch_ref}"),
+        })
+    } else {
+        None
+    }
+}
+
+/// Whether `create_worktree_from_branch` can check `branch_ref` out without a fetch.
+pub fn branch_ref_exists(repo_path: &str, branch_ref: &str) -> bool {
+    resolve_branch_ref(repo_path, branch_ref).is_some()
+}
+
+/// Whether a configured `remote.origin.fetch` refspec already maps
+/// `refs/heads/<branch>` into the local ref space. False for a `--single-branch`
+/// clone asked about any other branch.
+fn origin_fetches(repo_dir: &str, branch: &str) -> bool {
+    let Ok(out) = Command::new("git")
+        .args(["-C", repo_dir, "config", "--get-all", "remote.origin.fetch"])
+        .env_remove("GIT_CONFIG")
+        .output()
+    else {
+        return false;
+    };
+    let want = format!("refs/heads/{branch}");
+    String::from_utf8_lossy(&out.stdout).lines().any(|spec| {
+        let src = spec.trim().trim_start_matches('+').split(':').next().unwrap_or_default();
+        match src.split_once('*') {
+            // The length term stops `pre` and `post` overlapping in `want`:
+            // without it `+refs/heads/a*a:…` claims to cover `refs/heads/a`,
+            // and the widening that the branch actually needs is skipped.
+            Some((pre, post)) => {
+                want.len() >= pre.len() + post.len()
+                    && want.starts_with(pre)
+                    && want.ends_with(post)
+            }
+            None => src == want,
+        }
+    })
+}
+
+/// A `--single-branch` clone maps only its own branch, and `worktree add
+/// --track` then dies with "not a branch" on any other tracking ref. Add
+/// `<branch>*` to origin's refspecs unless one already covers it. A glob, so it
+/// also fetches every origin branch starting with `<branch>` from then on: the
+/// price of a plain `git fetch` that never breaks once origin deletes the
+/// branch. Only called once the tracking ref exists, so a typo never gets here.
+/// Best-effort: a failure is logged and the checkout's own error is the one
+/// worth showing.
+fn widen_origin_fetch(repo_dir: &str, branch: &str) {
+    // `HEAD` resolves through the `origin/HEAD` symref, and a `HEAD*` refspec
+    // would write through it.
+    if !crate::git::is_valid_branch_name(branch) || origin_fetches(repo_dir, branch) {
+        return;
+    }
+    match Command::new("git")
+        .args(["-C", repo_dir, "remote", "set-branches", "--add", "origin", &format!("{branch}*")])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+    {
+        Ok(st) if st.success() => {}
+        Ok(st) => tracing::warn!(branch, "couldn't widen remote.origin.fetch ({st})"),
+        Err(e) => tracing::warn!(branch, "couldn't widen remote.origin.fetch ({e})"),
+    }
+}
+
 /// Create a worktree (at `<base_dir>/worktrees/<repo_id>/<workspace_name>`)
 /// that checks out an EXISTING branch instead of forking a
 /// new one. `branch_ref` may be a local branch (`feat/x`), a
@@ -388,6 +475,9 @@ fn copy_recursive(src: &Path, dest: &Path) -> std::io::Result<()> {
 /// `origin/`. For a remote-only ref a local tracking branch is created; for a
 /// local branch it's checked out directly (git refuses if it's already checked
 /// out in another worktree — surfaced as a `Fallback`).
+///
+/// Local refs only: callers run [`crate::git::ensure_branch_fetched`] first for
+/// a branch that may exist only on origin.
 pub fn create_worktree_from_branch(
     repo_path: &str,
     repo_id: &str,
@@ -407,23 +497,26 @@ pub fn create_worktree_from_branch(
 
     // Resolve the ref: an existing local branch is checked out directly; a remote
     // ref gets a new local tracking branch (named after the remote's short name).
-    let (args, branch_name): (Vec<String>, String) =
-        if verify_ref(repo_path, &format!("refs/heads/{branch_ref}")) {
-            (vec!["worktree".into(), "add".into(), worktree_path.clone(), branch_ref.into()],
-             branch_ref.into())
-        } else if verify_ref(repo_path, &format!("refs/remotes/{branch_ref}")) {
-            // e.g. "origin/feat/x" -> local "feat/x"
-            let local = branch_ref.split_once('/').map(|(_, r)| r).unwrap_or(branch_ref).to_string();
+    let (args, branch_name): (Vec<String>, String) = match resolve_branch_ref(repo_path, branch_ref) {
+        Some(BranchRef::Local(b)) => {
+            (vec!["worktree".into(), "add".into(), worktree_path.clone(), b.clone()], b)
+        }
+        Some(BranchRef::Track { local, upstream }) => {
+            // A leftover `refs/heads/<local>` makes the add fail "already
+            // exists", so leave the config alone on a doomed create.
+            if upstream == format!("origin/{local}")
+                && !verify_ref(repo_path, &format!("refs/heads/{local}"))
+            {
+                widen_origin_fetch(repo_path, &local);
+            }
             (vec!["worktree".into(), "add".into(), "--track".into(), "-b".into(),
-                  local.clone(), worktree_path.clone(), branch_ref.into()],
+                  local.clone(), worktree_path.clone(), upstream],
              local)
-        } else if verify_ref(repo_path, &format!("refs/remotes/origin/{branch_ref}")) {
-            (vec!["worktree".into(), "add".into(), "--track".into(), "-b".into(),
-                  branch_ref.into(), worktree_path.clone(), format!("origin/{branch_ref}")],
-             branch_ref.into())
-        } else {
+        }
+        None => {
             return WorktreeResult::Fallback { reason: format!("branch not found: {branch_ref}") };
-        };
+        }
+    };
 
     let output = Command::new("git").args(["-C", repo_path]).args(&args).output();
     finish_worktree_add(repo_path, output, worktree_path, branch_name)
@@ -901,6 +994,45 @@ mod tests {
             }
             WorktreeResult::Fallback { reason } => panic!("expected Created (tracking), got: {reason}"),
         }
+    }
+
+    /// A repo whose origin fetches only `main`, as a `--single-branch` clone does.
+    fn single_branch_remote() -> TempDir {
+        let repo = TempDir::new().unwrap();
+        init_git_repo(repo.path());
+        let rp = repo.path().to_str().unwrap();
+        Command::new("git").args(["-C", rp, "remote", "add", "-t", "main", "origin", rp]).output().unwrap();
+        repo
+    }
+
+    fn fetch_specs(rp: &str) -> Vec<String> {
+        let out = Command::new("git")
+            .args(["-C", rp, "config", "--get-all", "remote.origin.fetch"])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).lines().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn widening_adds_one_glob_per_branch() {
+        let repo = single_branch_remote();
+        let rp = repo.path().to_str().unwrap();
+        widen_origin_fetch(rp, "feat");
+        widen_origin_fetch(rp, "feat");
+        // Already covered by the `feat*` glob.
+        widen_origin_fetch(rp, "feature");
+        assert_eq!(
+            fetch_specs(rp),
+            ["+refs/heads/main:refs/remotes/origin/main", "+refs/heads/feat*:refs/remotes/origin/feat*"]
+        );
+    }
+
+    #[test]
+    fn widening_never_adds_a_head_refspec() {
+        let repo = single_branch_remote();
+        let rp = repo.path().to_str().unwrap();
+        widen_origin_fetch(rp, "HEAD");
+        assert_eq!(fetch_specs(rp), ["+refs/heads/main:refs/remotes/origin/main"]);
     }
 
     // --- worktree file copy --------------------------------------------------

@@ -50,7 +50,7 @@ git worktree. A `kmd` CLI mirrors the core actions.
 - **All `gh` calls go through `git::run_gh`** — non-interactive (prompts/pager off,
   stdin null), ETXTBSY-retry, 20s timeout. Never invoke `gh` directly.
 - **Network git follows `git::fetch_origin_branch`'s recipe**: `GIT_TERMINAL_PROMPT=0`,
-  an empty `GIT_ASKPASS`, `batch_ssh_command()` (batch mode plus keepalives),
+  an empty `GIT_ASKPASS`, `GCM_INTERACTIVE=never`, `batch_ssh_command()` (batch mode plus keepalives),
   `http_stall()`, `-c gc.auto=0 -c maintenance.auto=false`, null stdin, and
   `wait_bounded`, which stops waiting at 20 s but never kills: a slow fetch still
   lands, keepalives and the https limit end a dead connection or a stalled
