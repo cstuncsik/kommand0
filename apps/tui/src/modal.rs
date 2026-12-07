@@ -140,13 +140,23 @@ pub(crate) enum ModalState {
         repo_name: String,
         name: String,
     },
-    /// A `gh issue develop` lookup is in flight for `issue`. Nothing is
-    /// editable: Esc stops kommand0 waiting, every other key is swallowed.
+    /// A background request is in flight: with `branch` `None`, a `gh issue
+    /// develop` lookup for `issue`; with `Some(b)`, a fetch of
+    /// [`fetch_ref`]`(issue, b)` from origin (`issue` holds the Name field).
+    /// Nothing is editable: Esc stops kommand0 waiting, every other key is
+    /// swallowed.
     ResolvingIssue {
         repo_id: String,
         repo_name: String,
         issue: String,
+        branch: Option<String>,
     },
+}
+
+/// The branch a branch-fetch request targets: the Branch field when filled,
+/// else the Name field (the slash-name path).
+pub(crate) fn fetch_ref<'a>(issue: &'a str, branch: &'a str) -> &'a str {
+    if branch.is_empty() { issue } else { branch }
 }
 
 impl ModalState {
@@ -1236,7 +1246,7 @@ pub(crate) fn render_modal(frame: &mut ratatui::Frame, modal: &ModalState, theme
                 inner[2],
             );
         }
-        ModalState::ResolvingIssue { repo_name, issue, .. } => {
+        ModalState::ResolvingIssue { repo_name, issue, branch, .. } => {
             let area = centered_rect(55, 20, frame.area());
             frame.render_widget(Clear, area);
 
@@ -1263,9 +1273,17 @@ pub(crate) fn render_modal(frame: &mut ratatui::Frame, modal: &ModalState, theme
                 .border_style(Style::default().fg(th.accent));
             frame.render_widget(block, area);
 
-            // Name the target: this can perform a remote write.
-            frame.render_widget(
-                Paragraph::new(vec![
+            // Name the target: an issue lookup can perform a remote write.
+            let lines = match branch {
+                Some(b) => {
+                    let r = fetch_ref(issue, b);
+                    let r = r.strip_prefix("origin/").unwrap_or(r);
+                    vec![Line::styled(
+                        format!("Fetching {r} from {repo_name}'s origin."),
+                        Style::default().fg(th.text),
+                    )]
+                }
+                None => vec![
                     Line::styled(
                         format!("Resolving issue {issue} on {repo_name}'s origin."),
                         Style::default().fg(th.text),
@@ -1274,10 +1292,9 @@ pub(crate) fn render_modal(frame: &mut ratatui::Frame, modal: &ModalState, theme
                         "GitHub may create a new linked branch.",
                         Style::default().fg(th.muted),
                     ),
-                ])
-                .wrap(Wrap { trim: true }),
-                inner[0],
-            );
+                ],
+            };
+            frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner[0]);
 
             // Esc does NOT cancel the remote operation, so the footer must not
             // imply it does.
@@ -1650,6 +1667,7 @@ mod tests {
             repo_id: "r1".into(),
             repo_name: "demo".into(),
             issue: "123".into(),
+            branch: None,
         };
         let mut modal = resolving();
         assert!(matches!(handle_modal_key(&mut modal, key(KeyCode::Esc)), ModalResult::Cancelled));
@@ -1669,6 +1687,13 @@ mod tests {
             );
             assert!(matches!(modal, ModalState::ResolvingIssue { .. }), "{code:?} leaves it open");
         }
+    }
+
+    #[test]
+    fn fetch_ref_prefers_the_branch_field() {
+        assert_eq!(fetch_ref("ghost/nope", ""), "ghost/nope");
+        assert_eq!(fetch_ref("ws", "team/x"), "team/x");
+        assert_eq!(fetch_ref("", "team/x"), "team/x");
     }
 
     #[test]

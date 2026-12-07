@@ -3910,9 +3910,11 @@ impl App {
     }
 
     /// Resolve an issue reference to its linked branch off the render loop (up
-    /// to two gh network calls plus a fetch). The latch and the modal are set
-    /// before the `tx` check, so unit tests (no `tx`) still see the routing.
-    fn start_issue_resolve(&mut self, repo: &RepoEntry, issue: String) {
+    /// to two gh network calls plus a fetch), or with `branch` `Some`, fetch the
+    /// submitted branch from origin (see `ModalState::ResolvingIssue`). The
+    /// latch and the modal are set before the `tx` check, so unit tests (no
+    /// `tx`) still see the routing.
+    fn start_issue_resolve(&mut self, repo: &RepoEntry, issue: String, branch: Option<String>) {
         // Esc stops us WAITING, it does not stop the worker, so without this a
         // resubmit runs a second `gh issue develop` against the same issue. If
         // the second `--list` beats the first create, BOTH create: the issue
@@ -3928,13 +3930,13 @@ impl App {
             let (repo_id, repo_name) = (repo.id.clone(), repo.name.clone());
             self.finish_add_workspace(
                 Err(anyhow::anyhow!(
-                    "an issue lookup is still running; \
+                    "a previous lookup is still running; \
                      wait for it to finish before starting another"
                 )),
                 repo_id,
                 repo_name,
                 issue,
-                String::new(),
+                branch.unwrap_or_default(),
             );
             return;
         }
@@ -3945,6 +3947,7 @@ impl App {
             repo_id: repo.id.clone(),
             repo_name: repo.name.clone(),
             issue: issue.clone(),
+            branch: branch.clone(),
         };
         let Some(tx) = self.issue_tx.clone() else {
             return; // not wired (unit tests)
@@ -3954,16 +3957,25 @@ impl App {
         self.issue_worker_started = Some(Instant::now());
         let repo_path = repo.path.clone();
         std::thread::spawn(move || {
-            let mut guard = SendOnDrop {
-                tx,
-                payload: Some((req, Err("the issue lookup was interrupted".to_string()))),
+            let interrupted = match branch {
+                None => "the issue lookup was interrupted",
+                Some(_) => "the branch fetch was interrupted",
             };
-            let result = kommand0_core::issue_branch(&repo_path, &issue);
+            let mut guard = SendOnDrop { tx, payload: Some((req, Err(interrupted.to_string()))) };
+            let result = match branch {
+                None => kommand0_core::issue_branch(&repo_path, &issue),
+                Some(b) => {
+                    let r = modal::fetch_ref(&issue, &b).to_string();
+                    kommand0_core::ensure_branch_fetched(&repo_path, &r)
+                        .map(|()| kommand0_core::IssueBranch { branch: r, reused: true })
+                }
+            };
             guard.payload = Some((req, result));
         });
     }
 
-    /// Adopt the branch an issue resolved to (or surface the failure).
+    /// Adopt the branch an issue resolved to, or create on a fetched branch (or
+    /// surface the failure).
     fn finish_issue_resolve(&mut self, req: u64, result: Result<kommand0_core::IssueBranch, String>) {
         // FIRST, before any early return: the worker that produced this reply is
         // done, so a dropped stale reply still releases the re-entry guard.
@@ -3986,9 +3998,9 @@ impl App {
         self.issue_req = None;
         // Take the create context off the in-flight modal. The latch check above
         // already proved this reply is the current one, so no id is needed here.
-        let (repo_id, repo_name, issue) = match std::mem::take(&mut self.modal) {
-            modal::ModalState::ResolvingIssue { repo_id, repo_name, issue } => {
-                (repo_id, repo_name, issue)
+        let (repo_id, repo_name, issue, branch) = match std::mem::take(&mut self.modal) {
+            modal::ModalState::ResolvingIssue { repo_id, repo_name, issue, branch } => {
+                (repo_id, repo_name, issue, branch)
             }
             other => {
                 // Defensive: some other modal replaced ours without clearing the
@@ -4004,6 +4016,17 @@ impl App {
                 return;
             }
         };
+        // A branch fetch landed: create on the submitted branch, or reopen with
+        // both fields. No linked-branch notice, nothing was linked.
+        if let Some(b) = branch {
+            match result {
+                Ok(_) => self.create_from_submitted_branch(repo_id, repo_name, issue, b),
+                Err(e) => {
+                    self.finish_add_workspace(Err(anyhow::Error::msg(e)), repo_id, repo_name, issue, b)
+                }
+            }
+            return;
+        }
         // The workspace name comes from the branch; `finish_add_workspace`
         // reopens Add Workspace with the typed ref + the error on failure, so
         // gh's own message is what the user sees.
@@ -4029,6 +4052,22 @@ impl App {
                 false,
             ));
         }
+    }
+
+    /// Create on the branch submitted in Add Workspace: `fetch_ref(name, branch)`,
+    /// named by a non-empty Name only when the Branch field was filled (the
+    /// slash-name path lets core derive the name). Errors reopen with both fields.
+    fn create_from_submitted_branch(
+        &mut self,
+        repo_id: String,
+        repo_name: String,
+        name: String,
+        branch: String,
+    ) {
+        let target = modal::fetch_ref(&name, &branch).to_string();
+        let ws_name = (!branch.is_empty() && !name.is_empty()).then_some(name.as_str());
+        let result = self.state.create_workspace_from_branch(ws_name, &repo_id, &target);
+        self.finish_add_workspace(result, repo_id, repo_name, name, branch);
     }
 
     /// Quit from either pane (tree `q`, pane `Ctrl+A q`). Refused while a
@@ -4602,13 +4641,17 @@ async fn handle_key(app: &mut App, key: KeyEvent) -> anyhow::Result<KeyOutcome> 
                     // An explicitly-filled Branch field checks out that branch as
                     // today — the detect-and-offer flow is only for a blank one.
                     // A blank name means derive a path-safe one from the branch.
-                    let repo_name = repo.map(|r| r.name).unwrap_or_default();
-                    let result = app.state.create_workspace_from_branch(
-                        (!name.is_empty()).then_some(name.as_str()),
-                        &repo_id,
-                        &branch,
-                    );
-                    app.finish_add_workspace(result, repo_id, repo_name, name, branch);
+                    // A branch only origin has is fetched first, off the render
+                    // loop.
+                    match repo {
+                        Some(repo) if kommand0_core::needs_fetch(&repo.path, &branch) => {
+                            app.start_issue_resolve(&repo, name, Some(branch));
+                        }
+                        repo => {
+                            let repo_name = repo.map(|r| r.name).unwrap_or_default();
+                            app.create_from_submitted_branch(repo_id, repo_name, name, branch);
+                        }
+                    }
                 } else if let Some(repo) = repo {
                     // An issue reference (123, #123, or an issue URL) in the Name
                     // field means "the branch GitHub links to that issue".
@@ -4617,16 +4660,19 @@ async fn handle_key(app: &mut App, key: KeyEvent) -> anyhow::Result<KeyOutcome> 
                     // before name validation (a bare number would pass it), but
                     // AFTER the filled-Branch-field check above, which still wins.
                     if kommand0_core::is_issue_ref(&name) {
-                        app.start_issue_resolve(&repo, name);
+                        app.start_issue_resolve(&repo, name, None);
                     }
                     // A name with a '/' can only mean an existing branch (workspace
                     // names ban path separators): check it out directly, the
-                    // workspace name derived by core. A missing branch surfaces
-                    // core's error, with the typed name preserved for a retry.
+                    // workspace name derived by core, fetching it from origin
+                    // first when only origin has it. A missing branch surfaces
+                    // the error, with the typed name preserved for a retry.
                     else if name.contains('/') {
-                        let result =
-                            app.state.create_workspace_from_branch(None, &repo_id, &name);
-                        app.finish_add_workspace(result, repo_id, repo.name, name, String::new());
+                        if kommand0_core::needs_fetch(&repo.path, &name) {
+                            app.start_issue_resolve(&repo, name, Some(String::new()));
+                        } else {
+                            app.create_from_submitted_branch(repo_id, repo.name, name, String::new());
+                        }
                     }
                     // Blank branch: offer the checkout only for a valid, unused
                     // name whose bare branch already exists — otherwise fall
@@ -6462,6 +6508,52 @@ mod key_tests {
         dir
     }
 
+    /// Add a clone (id `real`) whose origin gained `branch` only after the
+    /// clone, so the clone has never seen it. The TempDir holds `origin/` and
+    /// `clone/`.
+    fn add_real_repo_with_origin(app: &mut App, branch: &str) -> tempfile::TempDir {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let origin = tmp.path().join("origin");
+        std::fs::create_dir_all(&origin).unwrap();
+        git_repo_with_branch(&origin, "seed");
+        let clone = tmp.path().join("clone");
+        git_in(tmp.path(), &["clone", "-q", origin.to_str().unwrap(), clone.to_str().unwrap()]);
+        git_in(&origin, &["branch", branch]);
+        let repo = RepoEntry {
+            id: "real".into(),
+            name: "real".into(),
+            path: clone.to_string_lossy().into_owned(),
+            added_at: None,
+        };
+        app.state.repos.push(repo.clone());
+        app.repos.push(repo);
+        tmp
+    }
+
+    fn git_in(dir: &std::path::Path, args: &[&str]) {
+        let ok = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(ok, "git {args:?} failed");
+    }
+
+    fn add_workspace_modal_with_branch(name: &str, branch: &str) -> modal::ModalState {
+        modal::ModalState::AddWorkspace {
+            repo_id: "real".into(),
+            repo_name: "real".into(),
+            input: name.into(),
+            cursor: name.len(),
+            branch: branch.into(),
+            branch_cursor: branch.len(),
+            field: modal::AddWorkspaceField::Name,
+            error: None,
+        }
+    }
+
     fn add_workspace_modal_for(repo_id: &str, name: &str) -> modal::ModalState {
         modal::ModalState::AddWorkspace {
             repo_id: repo_id.to_string(),
@@ -6530,20 +6622,111 @@ mod key_tests {
     }
 
     #[tokio::test]
-    async fn slash_name_missing_branch_reopens_with_error() {
+    async fn a_missing_branch_fetches_then_reopens_with_the_error() {
+        // (Name, Branch, the ref the modal names.)
+        let rows = [
+            ("ghost/nope", "", "ghost/nope"),
+            ("ws", "ghost", "ghost"),
+            ("ws", "origin/ghost", "ghost"),
+        ];
+        for (name, branch, target) in rows {
+            let mut app = test_app();
+            let _repo = add_real_repo(&mut app, "feat");
+            app.modal = add_workspace_modal_with_branch(name, branch);
+            press(&mut app, KeyCode::Enter).await;
+
+            match &app.modal {
+                modal::ModalState::ResolvingIssue { branch: Some(b), .. } => assert_eq!(b, branch),
+                _ => panic!("{name}: expected a branch fetch in flight"),
+            }
+            let req = app.issue_req.expect("the fetch is latched in flight");
+            assert!(!app.workspaces.iter().any(|w| w.repo_id == "real"), "{name}: nothing created yet");
+            let text = render_to_string(&mut app, 100, 30);
+            assert!(text.contains(&format!("Fetching {target} from real's origin")), "{text}");
+            assert!(!text.contains("linked branch"), "no issue wording: {text}");
+
+            let err = format!("couldn't fetch {target} from origin: boom");
+            app.finish_issue_resolve(req, Err(err.clone()));
+            match &app.modal {
+                modal::ModalState::AddWorkspace { error, input, branch: b, .. } => {
+                    assert_eq!(error.as_deref(), Some(err.as_str()));
+                    assert_eq!(input, name, "the typed name is preserved for a retry");
+                    assert_eq!(b, branch, "the typed branch too");
+                }
+                _ => panic!("{name}: expected AddWorkspace reopened with an error"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fetched_branch_creates_the_workspace_without_a_linked_branch_notice() {
+        // (Name, Branch, the branch only origin has, the workspace it becomes.)
+        let rows = [
+            ("fetched/late", "", "fetched/late", "fetched-late"),
+            ("fetched-ws", "fetched/late2", "fetched/late2", "fetched-ws"),
+            ("", "fetched/late3", "fetched/late3", "fetched-late3"),
+        ];
+        for (name, branch, on_origin, ws_name) in rows {
+            let mut app = test_app();
+            let _repo = add_real_repo_with_origin(&mut app, on_origin);
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<IssueMsg>();
+            app.issue_tx = Some(tx);
+            app.modal = add_workspace_modal_with_branch(name, branch);
+            press(&mut app, KeyCode::Enter).await;
+            assert!(
+                matches!(app.modal, modal::ModalState::ResolvingIssue { branch: Some(_), .. }),
+                "{on_origin}: fetched off the render loop"
+            );
+
+            let (req, result) = recv(&mut rx).await;
+            app.finish_issue_resolve(req, result);
+            let ws = app.workspaces.iter().find(|w| w.name == ws_name).expect("workspace created");
+            assert_eq!(ws.branch_name.as_deref(), Some(on_origin));
+            assert!(matches!(app.modal, modal::ModalState::None), "modal closes");
+            assert!(app.issue_req.is_none(), "latch cleared");
+            assert!(app.profile_notice.is_none(), "nothing was linked, so no notice");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_already_fetched_branch_is_created_without_a_fetch() {
         let mut app = test_app();
-        let _repo = add_real_repo(&mut app, "feat");
-        // A '/' name whose branch doesn't exist must surface the checkout error,
-        // not the invalid-name one, and keep the typed name for a retry.
-        app.modal = add_workspace_modal_for("real", "ghost/nope");
+        let repo = add_real_repo_with_origin(&mut app, "synced/b");
+        git_in(&repo.path().join("clone"), &["fetch", "-q", "origin"]);
+        app.modal = add_workspace_modal_for("real", "synced/b");
         press(&mut app, KeyCode::Enter).await;
 
-        match &app.modal {
-            modal::ModalState::AddWorkspace { error: Some(e), input, .. } => {
-                assert!(e.contains("branch not found"), "surfaces the checkout error: {e}");
-                assert_eq!(input, "ghost/nope", "the typed name is preserved for a retry");
+        assert!(matches!(app.modal, modal::ModalState::None), "no fetch modal, created at once");
+        assert!(app.issue_req.is_none(), "no worker");
+        let ws = app.workspaces.iter().find(|w| w.name == "synced-b").expect("workspace created");
+        assert_eq!(ws.branch_name.as_deref(), Some("synced/b"));
+    }
+
+    #[tokio::test]
+    async fn the_worker_guard_is_shared_between_branch_fetches_and_issue_lookups() {
+        // A branch fetch releasing the guard early would let a second `gh issue
+        // develop` start next to a running one. Starts with the fetch (no
+        // origin, so it fails fast) so no real gh ever runs.
+        let mut app = test_app();
+        let _repo = add_real_repo(&mut app, "guardshared");
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<IssueMsg>();
+        app.issue_tx = Some(tx);
+        app.modal = add_workspace_modal_for("real", "ghost/nope");
+        press(&mut app, KeyCode::Enter).await;
+        assert!(app.issue_worker_started.is_some(), "the fetch worker is latched");
+        press(&mut app, KeyCode::Esc).await;
+
+        for (name, branch) in [("1", ""), ("ws", "other/missing")] {
+            app.modal = add_workspace_modal_with_branch(name, branch);
+            press(&mut app, KeyCode::Enter).await;
+            match &app.modal {
+                modal::ModalState::AddWorkspace { error: Some(e), input, branch: b, .. } => {
+                    assert!(e.contains("still running"), "{name}: says why it refused: {e}");
+                    assert_eq!(input, name);
+                    assert_eq!(b, branch);
+                }
+                _ => panic!("{name}: expected AddWorkspace reopened with an error"),
             }
-            _ => panic!("expected AddWorkspace reopened with an error"),
         }
     }
 
@@ -6904,25 +7087,27 @@ mod key_tests {
     #[tokio::test]
     async fn explicit_branch_preserves_typed_branch_on_error() {
         let mut app = test_app();
-        let _repo = add_real_repo(&mut app, "feat");
-        // Submit a name with an EXPLICIT branch that doesn't exist: the checkout
-        // fails, and the reopened modal must keep the typed branch (not blank it).
-        app.modal = modal::ModalState::AddWorkspace {
+        let repo = add_real_repo(&mut app, "feat");
+        app.state.workspaces.push(Workspace {
+            id: "w-ws".into(),
+            name: "ws".into(),
             repo_id: "real".into(),
-            repo_name: "real".into(),
-            input: "ws".into(),
-            cursor: 2,
-            branch: "ghost".into(),
-            branch_cursor: 5,
-            field: modal::AddWorkspaceField::Name,
-            error: None,
-        };
+            working_dir: repo.path().to_string_lossy().into_owned(),
+            active: true,
+            created_at: 0,
+            worktree_path: None,
+            branch_name: None,
+        });
+        // A local branch needs no fetch, so the create fails right away (the
+        // name is taken), and the reopened modal must keep the typed branch.
+        app.modal = add_workspace_modal_with_branch("ws", "feat");
         press(&mut app, KeyCode::Enter).await;
 
+        assert!(app.issue_req.is_none(), "no worker for a local branch");
         match &app.modal {
             modal::ModalState::AddWorkspace { error: Some(e), branch, input, .. } => {
-                assert!(e.contains("couldn't check out branch"), "surfaces the create error: {e}");
-                assert_eq!(branch, "ghost", "the typed branch is preserved on error, not wiped");
+                assert!(e.contains("already exists"), "surfaces the create error: {e}");
+                assert_eq!(branch, "feat", "the typed branch is preserved on error, not wiped");
                 assert_eq!(input, "ws", "the typed name is preserved too");
             }
             _ => panic!("expected AddWorkspace reopened with an error"),
@@ -9559,6 +9744,7 @@ mod key_tests {
                 repo_id: "real".into(),
                 repo_name: repo.into(),
                 issue: "123".into(),
+                branch: None,
             };
             let text = render_to_string(&mut app, w, h);
             let at = format!("at {w}x{h}");
