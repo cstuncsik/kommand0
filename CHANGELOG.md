@@ -5,6 +5,17 @@ All notable changes to kommand0 are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- Creating a workspace from a branch that exists on origin but was never fetched
+  (the Add Workspace Branch field, a `/` name, `kmd workspace create --branch`)
+  now fetches it instead of failing with "branch not found".
+- In a `--single-branch` clone, a linked or typed branch that doesn't exist (or
+  is later deleted on origin) no longer adds a refspec to `remote.origin.fetch`
+  that breaks every later `git fetch`: the widening now happens only at
+  checkout, as a glob. (Exact refspecs written by earlier releases are left as
+  they are.)
+
 ## [0.32.0] - 2026-10-21
 
 ### Added
