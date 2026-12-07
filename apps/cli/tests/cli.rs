@@ -284,6 +284,8 @@ fn workspace_create_reports_a_branch_it_cannot_check_out() {
         assert_eq!(err.contains(&format!("Fetching {branch} from origin")), fetched, "{branch}: {err}");
         if fetched {
             assert!(err.contains(&format!("couldn't fetch {branch}")), "{branch}: {err}");
+        } else {
+            assert!(err.contains("branch not found"), "{branch}: {err}");
         }
     }
     let after = stdout(&kmd(&state, &[], &["workspace", "status"]));
