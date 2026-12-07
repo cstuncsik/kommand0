@@ -194,6 +194,8 @@ fn workspace_create_from_an_existing_branch() {
         &["workspace", "create", "--repo", repo.to_str().unwrap(), "--branch", "feat/login"],
     );
     assert!(out.status.success(), "create --branch: {}", String::from_utf8_lossy(&out.stderr));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("Fetching"), "a local branch needs no fetch: {err}");
 
     // The workspace adopted feat/login (no fresh fork).
     let status = kmd(&state_dir, &[], &["workspace", "status"]);
@@ -211,6 +213,48 @@ fn workspace_create_from_an_existing_branch() {
         "clear error: {}",
         String::from_utf8_lossy(&bad.stderr)
     );
+}
+
+#[test]
+fn workspace_create_fetches_an_origin_only_branch() {
+    // A branch pushed to origin by someone else (a bot, CI) was never fetched,
+    // so only origin has it: `--branch` must fetch it, not fail "not found".
+    let tmp = tempfile::tempdir().unwrap();
+    let state = setup(tmp.path());
+    let repo = tmp.path().join("repo");
+    // A commit distinct from the clone's HEAD, so the check-out proves it came
+    // from origin.
+    let late = Command::new("git")
+        .args(["-C", repo.to_str().unwrap(), "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "late"])
+        .output()
+        .unwrap();
+    let late = String::from_utf8_lossy(&late.stdout).trim().to_string();
+    run_git(&repo, &["push", "-q", "origin", &format!("{late}:refs/heads/cat-bot/run-1")]);
+    run_git(&repo, &["update-ref", "-d", "refs/remotes/origin/cat-bot/run-1"]);
+    let gh = tmp.path().join("gh");
+    write_stub(&gh, "#!/bin/sh\necho \"gh must not run\" >&2\nexit 99\n");
+
+    let out = kmd(
+        &state,
+        &[
+            ("KOMMAND0_GH_BIN", gh.to_str().unwrap()),
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+        ],
+        &["workspace", "create", "--repo", repo.to_str().unwrap(), "--branch", "cat-bot/run-1"],
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "create --branch: {err}");
+    assert!(err.contains("Fetching cat-bot/run-1 from origin"), "progress on stderr: {err}");
+    assert!(!err.contains("gh must not run"), "{err}");
+
+    let status = kmd(&state, &[], &["workspace", "status"]);
+    assert!(stdout(&status).contains("cat-bot/run-1"), "shows the fetched branch: {}", stdout(&status));
+    let tip = Command::new("git")
+        .args(["-C", repo.to_str().unwrap(), "rev-parse", "refs/heads/cat-bot/run-1"])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&tip.stdout).trim(), late, "checked out origin's commit");
 }
 
 /// A tracked repo with a real branch `feat` (no matching workspace yet). Returns
@@ -372,8 +416,8 @@ fn the_linked_branch_fetch_never_asks_for_credentials() {
     let path = git_shim(
         &tmp.path().join("shim"),
         &format!(
-            "printf '%s [%s][%s][%s][%s][%s]\\n' \"$*\" \"${{GIT_TERMINAL_PROMPT-UNSET}}\" \
-             \"${{GIT_SSH_COMMAND-UNSET}}\" \"${{GIT_ASKPASS-UNSET}}\" \
+            "printf '%s [%s][%s][%s][%s][%s][%s]\\n' \"$*\" \"${{GIT_TERMINAL_PROMPT-UNSET}}\" \
+             \"${{GIT_SSH_COMMAND-UNSET}}\" \"${{GIT_ASKPASS-UNSET}}\" \"${{GCM_INTERACTIVE-UNSET}}\" \
              \"${{GIT_HTTP_LOW_SPEED_LIMIT-UNSET}}\" \"${{GIT_HTTP_LOW_SPEED_TIME-UNSET}}\" \
              >> \"{}\"",
             log.display()
@@ -412,6 +456,11 @@ fn the_linked_branch_fetch_never_asks_for_credentials() {
         lines[fetch].contains(&format!("[0][ssh -F /dev/null {SSH_OPTS}][]")),
         "no terminal or askpass prompt, and batch mode and keepalives are appended to the \
          user's ssh command: {}",
+        lines[fetch]
+    );
+    assert!(
+        lines[fetch].contains(&format!("{SSH_OPTS}][][never]")),
+        "nor a Git Credential Manager prompt: {}",
         lines[fetch]
     );
     // Only checkable when the developer's shell doesn't export its own.
