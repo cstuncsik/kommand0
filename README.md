@@ -114,7 +114,8 @@ existing branch first: if a branch matching `<name>` already exists (local or
 `origin`), on a terminal it prompts to check it out instead of forking;
 non-interactively (piped/CI) it forks the suffixed branch and notes the actual
 name on stderr. Pass `--fork` to force a new branch, or `--branch <name>` to
-check one out explicitly. `--no-worktree` skips the worktree entirely and uses
+check one out explicitly (a branch only `origin` has is fetched first).
+`--no-worktree` skips the worktree entirely and uses
 the repo root as the working directory (can't be combined with `--branch` or
 `--fork`).
 
@@ -136,10 +137,12 @@ as not found. An issue **URL** must point at that same `origin` repo. If `origin
 isn't an `owner/repo` URL (a local path, or no `origin` at all) there is nothing
 to pin to, so kommand0 refuses URL refs, and leaves the targeting to gh only
 while `origin` is the sole remote: with another remote configured it refuses
-outright rather than let gh pick one. On a `--single-branch` clone the linked
-branch falls outside `origin`'s refspec, so kommand0 adds it to
-`remote.origin.fetch` in the repo's git config: one line per issue branch, left
-in place afterwards even if the branch is then refused.
+outright rather than let gh pick one. On a `--single-branch` clone a checked-out
+branch (an issue's, or one you typed) falls outside `origin`'s refspec, so the
+checkout adds a `<branch>*` glob to `remote.origin.fetch` in the repo's git
+config. That happens only once the branch has been fetched, never for a refused
+or missing one, and the glob also maps every `origin` branch whose name starts
+with that branch's.
 
 > Replace `kmd` with `cargo run -p kommand0-cli --` during development.
 
@@ -157,7 +160,7 @@ cargo run -p kommand0-tui   # from a checkout
 - **Session tabs**: a workspace can run several sessions, shown as tabs across the top of the right pane (`1 2 3 … +`); switch with `Ctrl+A [`/`]` or a click (up to 9), and `Ctrl+A l` toggles back to the last-active tab (tmux-style). Open a new **Claude Code** tab with `Ctrl+A c` (or the `[+]` tab), a **codex** tab with `Ctrl+A e`, a **gemini** tab with `Ctrl+A g`, an **opencode** tab with `Ctrl+A o`, a **pi** tab with `Ctrl+A p`, or a **shell** tab with `Ctrl+A s`: a `$SHELL` session in the worktree, for running anything (lazygit, or `tmux`/`zellij` for splits inside the pane). Tabs are marked by kind (codex `>`, gemini `✦`, opencode `○`, pi `π`, shell `$`). All five agent tabs resume their conversation on reopen; shell tabs reopen as fresh shells
 - **Session persistence**: each workspace gets a stable Claude session id, so reopening it (even after quitting kommand0) resumes the conversation via `claude --resume`; if that session was cleared from `~/.claude`, reopening starts a fresh one
 - **Mouse support**: click tree items and scroll the tree (clicking a workspace with a running session focuses that session, like Enter); inside the embedded pane, clicks and scroll are forwarded to Claude when it requests mouse input, so its own UI is fully interactive. Horizontal scroll (tilt wheel) or Shift+scroll over the content pane switches session tabs
-- **Modals**: add repos (`a`) and workspaces (`w`) directly from the TUI with path tab-completion. The add-workspace modal has an optional **Branch** field (`Tab` to switch fields) — leave it blank to fork a new branch, or enter an existing branch (local, or a remote `origin/…` ref) to check it out instead. With the Branch field blank, if the workspace **name** matches an existing branch (local or `origin`), a prompt offers to check it out instead of forking. Typing an issue reference (`123`, `#123`, or an issue URL) into the **Name** field instead creates the workspace on the branch GitHub links to that issue; for a workspace literally named `123`, use `kmd workspace create 123 --repo <repo> --fork` (the Branch field only checks out an *existing* branch)
+- **Modals**: add repos (`a`) and workspaces (`w`) directly from the TUI with path tab-completion. The add-workspace modal has an optional **Branch** field (`Tab` to switch fields) — leave it blank to fork a new branch, or enter an existing branch (local, or a remote `origin/…` ref; a branch only `origin` has is fetched first) to check it out instead. With the Branch field blank, if the workspace **name** matches an existing branch (local or `origin`), a prompt offers to check it out instead of forking. Typing an issue reference (`123`, `#123`, or an issue URL) into the **Name** field instead creates the workspace on the branch GitHub links to that issue; for a workspace literally named `123`, use `kmd workspace create 123 --repo <repo> --fork` (the Branch field only checks out an *existing* branch)
 - **Filter & archive**: press `/` to live-filter the workspace tree by name or branch (matched repos auto-expand, `Esc` clears); press `A` to archive/activate a workspace — so the tree stays navigable as you accumulate repos and workspaces
 - **Ordering**: repos and workspaces start in the order you added them. `K`/`J` move the selected one; `s` and `t` toggle a name or date-added sort (ascending → descending → off) for whichever level the cursor is on. The sorts are a view — turn one off and the hand-arranged order comes back, and moving an item while sorted keeps what you were looking at as the new saved order
 - **Git worktrees**: each workspace gets an isolated git worktree branch
@@ -415,8 +418,10 @@ run `git fetch origin` and then `git remote set-head origin -a`. Delete a
 leftover by hand with `git branch -D <branch>`.
 
 **A fetch fails where plain `git fetch` would prompt.** kommand0's fetches (the
-cleanups' default branch, an issue's linked branch) don't prompt, unless your
-own ssh command asks to (`-oBatchMode=no`): a prompt would hang behind the TUI. It adds batch mode and keepalives to the ssh command
+cleanups' default branch, an issue's linked branch, a branch you check out that
+only `origin` has) don't prompt, Git Credential Manager included
+(`GCM_INTERACTIVE=never`), unless your own ssh command asks to
+(`-oBatchMode=no`): a prompt would hang behind the TUI. It adds batch mode and keepalives to the ssh command
 (`-oServerAliveInterval=10 -oServerAliveCountMax=3 -oBatchMode=yes`; `GIT_SSH`
 is honored, and a plink or `simple` variant gets none), so load a
 passphrase-protected key with `ssh-add`. These options win over
