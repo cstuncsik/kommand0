@@ -1,0 +1,24 @@
+apps/cli/src/main.rs
+  s_4022f52b58bcac::t_2bce26e497eee0 615-622
+apps/cli/tests/cli.rs
+  s_4022f52b58bcac::t_47e7ef46d6758f 218-257
+  s_4022f52b58bcac::t_998ac3e0120fbd 197-198
+  s_4022f52b58bcac::t_cb18cb117e39dd 419-420,461-463
+  s_4022f52b58bcac::t_abb8669148ed36 258-259,464-465
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "fb42c40b272a1e01b89b2a67747492bfcc2878dd",
+  "prompts": {},
+  "sessions": {
+    "s_4022f52b58bcac": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "07356fcf-22aa-417d-8819-f29942864ce8",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Csaba Tuncsik <csaba.tuncsik@gmail.com>"
+    }
+  }
+}
