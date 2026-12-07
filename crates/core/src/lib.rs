@@ -19,7 +19,7 @@ pub use config::Config;
 pub use git::{
     BranchStatus, FileDiff, IssueBranch, PrChecks, PrReview, PrState, PrStatus, branch_status,
     diff_files_vs_default_branch, ensure_branch_fetched, is_issue_ref, issue_branch, needs_fetch,
-    pr_statuses,
+    origin_branch_name, pr_statuses,
 };
 pub use id::generate_id;
 pub use repo::{RepoEntry, run_git_status};

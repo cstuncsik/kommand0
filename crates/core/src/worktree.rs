@@ -410,7 +410,7 @@ fn resolve_branch_ref(repo_path: &str, branch_ref: &str) -> Option<BranchRef> {
 }
 
 /// Whether `create_worktree_from_branch` can check `branch_ref` out without a fetch.
-pub fn branch_ref_exists(repo_path: &str, branch_ref: &str) -> bool {
+pub(crate) fn branch_ref_exists(repo_path: &str, branch_ref: &str) -> bool {
     resolve_branch_ref(repo_path, branch_ref).is_some()
 }
 
