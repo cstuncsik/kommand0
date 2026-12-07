@@ -1032,7 +1032,10 @@ mod tests {
     fn a_checkout_widens_only_for_origin() {
         let repo = single_branch_remote();
         let rp = repo.path().to_str().unwrap();
-        let git = |args: &[&str]| Command::new("git").args(["-C", rp]).args(args).output().unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git").args(["-C", rp]).args(args).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
         let before = fetch_specs(repo.path());
         let base = TempDir::new().unwrap();
 
@@ -1049,7 +1052,10 @@ mod tests {
         // Another remote's branch is no business of origin's refspecs.
         git(&["remote", "add", "upstream", rp]);
         git(&["update-ref", "refs/remotes/upstream/y", "HEAD"]);
-        let _ = create_worktree_from_branch(rp, "r1", "ws2", base.path(), "upstream/y");
+        match create_worktree_from_branch(rp, "r1", "ws2", base.path(), "upstream/y") {
+            WorktreeResult::Created { branch_name, .. } => assert_eq!(branch_name, "y"),
+            WorktreeResult::Fallback { reason } => panic!("upstream/y must check out: {reason}"),
+        }
         assert_eq!(fetch_specs(repo.path()), before);
     }
 
