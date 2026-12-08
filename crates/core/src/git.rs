@@ -2509,8 +2509,10 @@ pub(crate) mod tests {
         git(&clone, &["fetch", "-q", "origin"]);
         git(&clone, &["branch", "feat"]);
         git(&clone, &["update-ref", "refs/remotes/origin/only", "HEAD"]);
-        // Any fetch now fails, so an Ok below proves none ran.
-        std::fs::remove_dir_all(&origin).unwrap();
+        // Any fetch now fails, so an Ok below proves none ran. Repointed, not
+        // deleted: a background git process can still be writing into origin.
+        let gone = tmp.path().join("gone");
+        git(&clone, &["remote", "set-url", "origin", gone.to_str().unwrap()]);
         let dir = clone.to_str().unwrap();
         let base = tmp.path().join("state");
         let rows = [
