@@ -6590,6 +6590,21 @@ mod key_tests {
     }
 
     #[tokio::test]
+    async fn a_head_name_never_opens_the_checkout_offer() {
+        let mut app = test_app();
+        let _repo = add_real_repo(&mut app, "head");
+        app.modal = add_workspace_modal_for("real", "head");
+        press(&mut app, KeyCode::Enter).await;
+
+        match &app.modal {
+            modal::ModalState::AddWorkspace { error: Some(e), .. } => {
+                assert!(e.contains("invalid workspace name"), "{e}")
+            }
+            _ => panic!("expected AddWorkspace reopened with the name error"),
+        }
+    }
+
+    #[tokio::test]
     async fn blank_branch_no_matching_branch_creates_workspace() {
         let mut app = test_app();
         let _repo = add_real_repo(&mut app, "feat");
