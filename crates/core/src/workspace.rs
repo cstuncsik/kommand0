@@ -83,8 +83,9 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let (mut state, _) = make_state_with_repo(&tmp);
         // Names that would escape the worktrees dir, trip git arg parsing, or
-        // that git refuses as bare branch names (HEAD, @).
-        for bad in ["", "   ", ".", "..", "../escape", "a/b", "a\\b", "-rf", "HEAD", "@"] {
+        // that git refuses as bare branch names (HEAD, @), and HEAD in any
+        // case (on a case-insensitive filesystem `head` aliases origin/HEAD).
+        for bad in ["", "   ", ".", "..", "../escape", "a/b", "a\\b", "-rf", "HEAD", "head", "Head", "@"] {
             let err = state
                 .create_workspace_with_base(Some(bad), "myapp", tmp.path())
                 .unwrap_err();

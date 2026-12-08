@@ -52,8 +52,7 @@ pub fn branch_exists_bare(repo_path: &str, name: &str) -> bool {
         return false;
     }
     verify_ref(repo_path, &format!("refs/heads/{name}"))
-        || (crate::git::is_origin_fetchable(name)
-            && verify_ref(repo_path, &format!("refs/remotes/origin/{name}")))
+        || verify_ref(repo_path, &format!("refs/remotes/origin/{name}"))
 }
 
 /// Resolve `<base_dir>/worktrees/<repo_id>/<workspace_name>` to an absolute
@@ -931,21 +930,6 @@ mod tests {
         let clone = work.path().join("repo");
         Command::new("git").args(["clone", origin.path().to_str().unwrap(), clone.to_str().unwrap()]).output().unwrap();
         assert!(!branch_exists_bare(clone.to_str().unwrap(), "HEAD"), "HEAD is not a branch");
-    }
-
-    #[test]
-    fn branch_exists_bare_false_for_a_head_alias_on_origin() {
-        // The checkout offer must not propose what the resolver refuses.
-        let repo = TempDir::new().unwrap();
-        init_git_repo(repo.path());
-        let rp = repo.path().to_str().unwrap();
-        Command::new("git").args(["-C", rp, "update-ref", "refs/remotes/origin/main", "HEAD"]).output().unwrap();
-        Command::new("git")
-            .args(["-C", rp, "symbolic-ref", "refs/remotes/origin/head", "refs/remotes/origin/main"])
-            .output()
-            .unwrap();
-        assert!(verify_ref(rp, "refs/remotes/origin/head"), "the alias is set up");
-        assert!(!branch_exists_bare(rp, "head"));
     }
 
     #[test]
