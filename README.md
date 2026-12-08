@@ -141,8 +141,9 @@ outright rather than let gh pick one. On a `--single-branch` clone a checked-out
 branch (an issue's, or one you typed) falls outside `origin`'s refspec, so the
 checkout adds a `<branch>*` glob to `remote.origin.fetch` in the repo's git
 config. That happens only once the branch has been fetched, never for a refused
-or missing one, and the glob also maps every `origin` branch whose name starts
-with that branch's.
+or missing one; the glob also maps every `origin` branch whose name starts
+with that branch's, and it is left in place afterwards. `--branch` asks only
+`origin`: for `<remote>/x` on another remote, fetch that remote first.
 
 > Replace `kmd` with `cargo run -p kommand0-cli --` during development.
 
@@ -421,7 +422,9 @@ leftover by hand with `git branch -D <branch>`.
 cleanups' default branch, an issue's linked branch, a branch you check out that
 only `origin` has) don't prompt, Git Credential Manager included
 (`GCM_INTERACTIVE=never`), unless your own ssh command asks to
-(`-oBatchMode=no`): a prompt would hang behind the TUI. It adds batch mode and keepalives to the ssh command
+(`-oBatchMode=no`): a prompt would hang behind the TUI. Over https, gh's
+credentials are tried after your own helpers, but only for a GitHub origin
+(github.com, a GHE.com tenant, `$GH_HOST`, or a host `gh auth login` knows). It adds batch mode and keepalives to the ssh command
 (`-oServerAliveInterval=10 -oServerAliveCountMax=3 -oBatchMode=yes`; `GIT_SSH`
 is honored, and a plink or `simple` variant gets none), so load a
 passphrase-protected key with `ssh-add`. These options win over

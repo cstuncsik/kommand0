@@ -625,8 +625,10 @@ fn main() -> anyhow::Result<()> {
                     }
                     (Some(b), false) => {
                         // A branch only origin has yet (never fetched) is fetched
-                        // first; a local hit stays offline.
+                        // first; a local hit stays offline. The name is checked
+                        // before, so a taken one doesn't wait out a fetch.
                         let repo_path = state.resolve_repo(&repo)?.path.clone();
+                        state.resolve_new_workspace(name.as_deref(), &repo, Some(&b))?;
                         if kommand0_core::needs_fetch(&repo_path, &b) {
                             let shown = kommand0_core::origin_branch_name(&b).unwrap_or(&b);
                             eprintln!("Fetching {shown} from origin...");

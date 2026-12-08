@@ -3703,7 +3703,7 @@ impl App {
         if self.create.is_some() {
             Some("a workspace is still being created; wait for it to finish")
         } else if self.issue_worker_started.is_some_and(|t| t.elapsed() < ISSUE_WORKER_MAX) {
-            Some("a lookup is still running; wait for it to finish")
+            Some("a branch fetch or issue lookup is still running; wait for it to finish")
         } else if self.delete_inflight.contains(repo_id) {
             Some("this repo is being deleted")
         } else {
@@ -4859,7 +4859,7 @@ impl App {
         self.modal = modal::ModalState::ResolvingIssue {
             repo_id: repo.id.clone(),
             repo_name: repo.name.clone(),
-            issue: issue.clone(),
+            input: issue.clone(),
             branch: branch.clone(),
         };
         let Some(tx) = self.issue_tx.clone() else {
@@ -4961,8 +4961,8 @@ impl App {
         // Take the create context off the in-flight modal. The latch check above
         // already proved this reply is the current one, so no id is needed here.
         let (repo_id, repo_name, issue, branch) = match std::mem::take(&mut self.modal) {
-            modal::ModalState::ResolvingIssue { repo_id, repo_name, issue, branch } => {
-                (repo_id, repo_name, issue, branch)
+            modal::ModalState::ResolvingIssue { repo_id, repo_name, input, branch } => {
+                (repo_id, repo_name, input, branch)
             }
             other => {
                 // Defensive: some other modal replaced ours without clearing the
@@ -5009,13 +5009,23 @@ impl App {
         }
     }
 
-    /// Create on the branch submitted in Add Workspace: `fetch_ref(name, branch)`,
-    /// named by a non-empty Name only when the Branch field was filled (the
-    /// slash-name path lets core derive the name). Errors reopen with both fields.
+    /// Create on the branch submitted in Add Workspace. Errors reopen with both
+    /// fields.
     fn create_from_submitted_branch(&mut self, repo_id: String, name: String, branch: String) {
-        let target = modal::fetch_ref(&name, &branch).to_string();
-        let ws_name = (!branch.is_empty() && !name.is_empty()).then(|| name.clone());
+        let (ws_name, target) = modal::submitted_branch(&name, &branch);
         self.start_create(repo_id, name, branch, ws_name, Some(target), None);
+    }
+
+    /// Fetch the submitted branch, which only origin has, then create on it.
+    /// The workspace name is checked first, so a taken or invalid one doesn't
+    /// wait out a fetch to be refused.
+    fn start_branch_fetch(&mut self, repo: &RepoEntry, name: String, branch: String) {
+        let (ws_name, target) = modal::submitted_branch(&name, &branch);
+        if let Err(e) = self.state.resolve_new_workspace(ws_name.as_deref(), &repo.id, Some(&target)) {
+            self.reopen_add_workspace(repo.id.clone(), repo.name.clone(), name, branch, e.to_string());
+            return;
+        }
+        self.start_issue_resolve(repo, name, Some(branch));
     }
 
     /// Quit from either pane (tree `q`, pane `Ctrl+A q`). Refused while a
@@ -5509,8 +5519,8 @@ async fn handle_key(app: &mut App, key: KeyEvent) -> anyhow::Result<KeyOutcome> 
             // nothing more: gh may already have created the linked branch, and
             // the next attempt adopts it through `--list` once the worker has
             // finished (`issue_worker_started` holds the retry until then). A
-            // cancelled branch fetch likewise still lands, and the next submit
-            // then resolves the branch locally. Clearing the latch on
+            // cancelled branch fetch keeps running too; once it has landed, the
+            // next submit finds the branch locally. Clearing the latch on
             // `Consumed` too would let one stray keypress during the wait drop
             // the real reply as stale. Scoped to the resolving modal so
             // cancelling any OTHER modal can't reach in here.
@@ -5568,7 +5578,7 @@ async fn handle_key(app: &mut App, key: KeyEvent) -> anyhow::Result<KeyOutcome> 
                     // loop.
                     match repo {
                         Some(repo) if kommand0_core::needs_fetch(&repo.path, &branch) => {
-                            app.start_issue_resolve(&repo, name, Some(branch));
+                            app.start_branch_fetch(&repo, name, branch);
                         }
                         _ => app.create_from_submitted_branch(repo_id, name, branch),
                     }
@@ -5589,7 +5599,7 @@ async fn handle_key(app: &mut App, key: KeyEvent) -> anyhow::Result<KeyOutcome> 
                     // the error, with the typed name preserved for a retry.
                     else if name.contains('/') {
                         if kommand0_core::needs_fetch(&repo.path, &name) {
-                            app.start_issue_resolve(&repo, name, Some(String::new()));
+                            app.start_branch_fetch(&repo, name, String::new());
                         } else {
                             app.create_from_submitted_branch(repo_id, name, String::new());
                         }
@@ -7547,8 +7557,9 @@ mod key_tests {
     }
 
     #[tokio::test]
-    async fn a_missing_branch_fetches_then_reopens_with_the_error() {
-        // (Name, Branch, the ref the modal names.)
+    async fn a_missing_branch_starts_a_fetch_and_a_failure_reopens_with_both_fields() {
+        // (Name, Branch, the ref the modal names.) The reply is made up here;
+        // the worker test below runs a real fetch.
         let rows = [
             ("ghost/nope", "", "ghost/nope"),
             ("ws", "ghost", "ghost"),
@@ -7556,7 +7567,7 @@ mod key_tests {
         ];
         for (name, branch, target) in rows {
             let mut app = test_app();
-            let _repo = add_real_repo(&mut app, "feat");
+            let _repo = add_real_repo_with_origin(&mut app, "seen");
             app.modal = add_workspace_modal_with_branch(name, branch);
             press(&mut app, KeyCode::Enter).await;
 
@@ -7579,6 +7590,59 @@ mod key_tests {
                     assert_eq!(b, branch, "the typed branch too");
                 }
                 _ => panic!("{name}: expected AddWorkspace reopened with an error"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_repo_without_origin_reports_a_missing_branch_without_a_fetch() {
+        // Nothing to fetch from: core's "branch not found", not git's
+        // "'origin' does not appear to be a git repository".
+        for (name, branch) in [("ghost/nope", ""), ("ws", "ghost")] {
+            let mut app = test_app();
+            let _repo = add_real_repo(&mut app, "feat");
+            app.modal = add_workspace_modal_with_branch(name, branch);
+            press(&mut app, KeyCode::Enter).await;
+
+            assert!(app.issue_req.is_none(), "{name}: no fetch in flight");
+            match &app.modal {
+                modal::ModalState::AddWorkspace { error: Some(e), input, branch: b, .. } => {
+                    assert!(e.contains("branch not found"), "{name}: {e}");
+                    assert_eq!((input.as_str(), b.as_str()), (name, branch));
+                }
+                _ => panic!("{name}: expected AddWorkspace reopened with an error"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_taken_name_is_refused_before_the_fetch() {
+        // Waiting out a fetch only to hear the name is taken would be wasted;
+        // a derived name (the `/` path, a blank Name) is checked the same way.
+        // (Name, Branch, the taken workspace name.)
+        for (name, branch, taken) in [("ws", "late/x", "ws"), ("late/x", "", "late-x"), ("", "late/x", "late-x")] {
+            let mut app = test_app();
+            let repo = add_real_repo_with_origin(&mut app, "late/x");
+            app.state.workspaces.push(Workspace {
+                id: "w-taken".into(),
+                name: taken.into(),
+                repo_id: "real".into(),
+                working_dir: repo.path().to_string_lossy().into_owned(),
+                active: true,
+                created_at: 0,
+                worktree_path: None,
+                branch_name: None,
+            });
+            app.modal = add_workspace_modal_with_branch(name, branch);
+            press(&mut app, KeyCode::Enter).await;
+
+            assert!(app.issue_req.is_none(), "{name:?}: no fetch started");
+            match &app.modal {
+                modal::ModalState::AddWorkspace { error: Some(e), input, branch: b, .. } => {
+                    assert!(e.contains("already exists"), "{name:?}: {e}");
+                    assert_eq!((input.as_str(), b.as_str()), (name, branch));
+                }
+                _ => panic!("{name:?}: expected AddWorkspace reopened with the name error"),
             }
         }
     }
@@ -7630,10 +7694,11 @@ mod key_tests {
     #[tokio::test]
     async fn the_worker_guard_is_shared_between_branch_fetches_and_issue_lookups() {
         // A branch fetch releasing the guard early would let a second `gh issue
-        // develop` start next to a running one. Starts with the fetch (no
-        // origin, so it fails fast) so no real gh ever runs.
+        // develop` start next to a running one. Starts with the fetch (of a
+        // branch the local origin lacks, so it fails fast) so no real gh ever
+        // runs.
         let mut app = test_app();
-        let _repo = add_real_repo(&mut app, "guardshared");
+        let _repo = add_real_repo_with_origin(&mut app, "guardshared");
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<IssueMsg>();
         app.issue_tx = Some(tx);
         app.modal = add_workspace_modal_for("real", "ghost/nope");
@@ -7664,9 +7729,10 @@ mod key_tests {
 
     #[tokio::test]
     async fn an_invalid_branch_name_fails_without_a_fetch() {
-        for (name, branch) in [("ghost/..nope", ""), ("ws", "a..b")] {
+        // Behind an origin, so only the name rule can stop the fetch.
+        for (name, branch) in [("ghost/..nope", ""), ("ws", "a..b"), ("ws", ".hidden"), ("x/a.lock", "")] {
             let mut app = test_app();
-            let _repo = add_real_repo(&mut app, "feat");
+            let _repo = add_real_repo_with_origin(&mut app, "seen");
             let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<IssueMsg>();
             app.issue_tx = Some(tx);
             app.modal = add_workspace_modal_with_branch(name, branch);
@@ -7719,7 +7785,7 @@ mod key_tests {
             press(&mut app, KeyCode::Enter).await;
 
             match &app.modal {
-                modal::ModalState::ResolvingIssue { issue, .. } => assert_eq!(issue, issue_ref),
+                modal::ModalState::ResolvingIssue { input, .. } => assert_eq!(input, issue_ref),
                 _ => panic!("{issue_ref}: expected ResolvingIssue"),
             }
             assert!(app.issue_req.is_some(), "{issue_ref}: the resolve is latched in flight");
@@ -11403,7 +11469,7 @@ mod key_tests {
             app.modal = modal::ModalState::ResolvingIssue {
                 repo_id: "real".into(),
                 repo_name: repo.into(),
-                issue: "123".into(),
+                input: "123".into(),
                 branch: None,
             };
             let text = render_to_string(&mut app, w, h);

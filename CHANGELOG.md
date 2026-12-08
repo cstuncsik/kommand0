@@ -9,18 +9,35 @@ All notable changes to kommand0 are documented here. The format is based on
 
 - Creating a workspace from a branch that exists on origin but was never fetched
   (the Add Workspace Branch field, a `/` name, `kmd workspace create --branch`)
-  now fetches it instead of failing with "branch not found".
-- In a `--single-branch` clone, an issue's linked branch that doesn't exist (or
-  is later deleted on origin) no longer adds a refspec to `remote.origin.fetch`
-  that breaks every later `git fetch`: the widening now happens only at
-  checkout, as a glob. (Exact refspecs written by earlier releases are left as
-  they are.)
-- kommand0's fetches and `gh` calls no longer let Git Credential Manager open
-  its GUI prompt.
+  now fetches it instead of failing with "branch not found". A branch that
+  doesn't resolve locally now costs a fetch (a typo shows git's "couldn't find
+  remote ref"). Not asked of origin: a name git would refuse, a repo with no
+  `origin`, and `<remote>/x` for another configured remote (fetch that remote
+  yourself). The workspace name is checked before the fetch.
+- In a `--single-branch` clone, a refspec is added to `remote.origin.fetch`
+  only once a branch (an issue's linked branch, or one you check out) has been
+  fetched, and as a `<branch>*` glob, so a branch that doesn't exist, or is
+  later deleted on origin, no longer breaks every later `git fetch`. The glob
+  also fetches every origin branch starting with that name, and stays in the
+  config after the workspace is gone. (Exact refspecs written by earlier
+  releases are left as they are.)
+- kommand0's fetches, worktree creates and `gh` calls no longer let Git
+  Credential Manager open its GUI prompt.
 - A branch named `head` (in any letter case) can no longer be checked out from
-  origin or fetched, nor used as a new workspace name: on a case-insensitive
-  filesystem it aliases `origin/HEAD`, and fetching it could move origin's
-  default branch.
+  a remote or fetched, nor used as a new workspace name (accented forms like
+  `héad` included, since the branch drops the accents): on a case-insensitive
+  filesystem it aliases the remote's `HEAD`, and fetching it could move the
+  local `origin/<default>` ref, while a local `head` branch made every later
+  worktree add in the repo fail.
+
+### Security
+
+- kommand0's fetches lend gh's credential helper only to a GitHub origin
+  (github.com, a GHE.com tenant, `$GH_HOST`, or a host `gh auth login` knows).
+  gh answers any other host with `GH_ENTERPRISE_TOKEN`, so a cleanup or checkout
+  fetch from, say, a GitLab HTTPS origin could send that token there.
+- **Bumped `serde_json` 1.0.149 to 1.0.157**, clearing RUSTSEC-2026-0649 and
+  RUSTSEC-2026-0650.
 
 ## [0.33.2] - 2026-11-24
 

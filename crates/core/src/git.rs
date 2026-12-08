@@ -1001,15 +1001,19 @@ pub(crate) fn fetch_origin_branch(
         }));
     }
     let refspec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
-    let helper = format!("credential.helper=!{} auth git-credential", shell_quote(gh_bin));
-    let spawned = Command::new("git")
-        // gh authenticates HTTPS through the credential helper it injects, so a
-        // private origin + a bare GH_TOKEN fetches only with this. `-c` APPENDS
-        // to the helper list, so a user's own helper still runs first, and it's
-        // never consulted for an ssh or local origin.
+    let mut git = Command::new("git");
+    git.args(["-C", repo_dir]);
+    // gh authenticates HTTPS through the credential helper it injects, so a
+    // private origin + a bare GH_TOKEN fetches only with this. `-c` APPENDS to
+    // the helper list, so a user's own helper still runs first. Only for a
+    // GitHub origin ([`gh_credential_helper`]).
+    if let Some(helper) = gh_credential_helper(repo_dir, gh_bin) {
+        git.args(["-c", &helper]);
+    }
+    let spawned = git
         // No auto-maintenance, as config so an older git doesn't choke on a
         // flag (`--no-auto-maintenance` is 2.29+): nothing beyond the one ref.
-        .args(["-C", repo_dir, "-c", &helper, "-c", "gc.auto=0", "-c", "maintenance.auto=false"])
+        .args(["-c", "gc.auto=0", "-c", "maintenance.auto=false"])
         // `--no-tags`: an explicit refspec would still auto-follow tags.
         // `--refmap=`: only this refspec updates a ref, not also the configured
         // `remote.origin.fetch` mappings, which may point into `refs/heads/`.
@@ -1046,24 +1050,38 @@ pub(crate) fn fetch_origin_branch(
     }
 }
 
-/// Whether `branch` may live under `refs/remotes/origin/`: a valid branch name
-/// that isn't `HEAD` in any case. On a case-insensitive filesystem (APFS)
+/// Whether `branch` may be fetched into `refs/remotes/origin/`: a valid branch
+/// name ([`is_valid_branch_name`]), no component git refuses (a leading `.`, a
+/// `.lock` suffix: git would fail the refspec with a raw "invalid refspec"),
+/// and not `HEAD` in any case. On a case-insensitive filesystem (APFS)
 /// `refs/remotes/origin/head` IS the `origin/HEAD` symref file, so fetching
-/// `head` writes through it and moves `origin/<default>`, and resolving `head`
-/// reads origin's default branch. Refused on every filesystem, so a repo
-/// behaves the same wherever it is cloned. Used by [`fetch_origin_branch`],
-/// [`origin_branch_name`] and the worktree resolver, widening and
-/// `branch_exists_bare`. Cleanup keeps git's own rule
-/// ([`is_valid_branch_name`]), so a local `head` still deletes.
+/// `head` writes through it and moves `origin/<default>`. Refused on every
+/// filesystem, so a repo behaves the same wherever it is cloned. Used by
+/// [`fetch_origin_branch`], [`origin_branch_name`] and the widening.
+/// `branch_exists_bare` doesn't need it: a `head` workspace name is refused
+/// before it is asked. Cleanup keeps [`is_valid_branch_name`], so a local
+/// `head` still deletes.
 pub(crate) fn is_origin_fetchable(branch: &str) -> bool {
-    is_valid_branch_name(branch) && !branch.eq_ignore_ascii_case("HEAD")
+    is_valid_branch_name(branch)
+        && !is_head_alias(branch)
+        && !branch.split('/').any(|c| c.starts_with('.') || c.ends_with(".lock"))
 }
 
-/// The refusal for a `HEAD` alias ([`is_origin_fetchable`]), `None` for any
-/// other name: "branch not found" would be a lie, the ref is there.
-pub(crate) fn head_alias_refusal(name: &str) -> Option<String> {
+/// `HEAD` in any letter case: on a case-insensitive filesystem a branch of
+/// that name under `refs/remotes/<remote>/` is the remote's HEAD symref.
+pub(crate) fn is_head_alias(name: &str) -> bool {
     name.eq_ignore_ascii_case("HEAD")
-        .then(|| format!("refusing branch {name}: it aliases the remote's HEAD"))
+}
+
+/// The refusal for a `HEAD` alias ([`is_head_alias`]), `None` for any other
+/// name: "branch not found" would be wrong, the name is refused by rule.
+pub(crate) fn head_alias_refusal(name: &str) -> Option<String> {
+    is_head_alias(name).then(|| {
+        format!(
+            "refusing branch {name}: a remote branch named HEAD (in any case) is the \
+             remote's HEAD on a case-insensitive filesystem"
+        )
+    })
 }
 
 /// The origin branch a typed ref names: `x` for `x` or `origin/x`. `Err` with
@@ -1078,19 +1096,34 @@ pub fn origin_branch_name(branch: &str) -> Result<&str, String> {
 }
 
 /// Whether [`ensure_branch_fetched`] would go to the network for `branch`: a
-/// repo root where it doesn't resolve locally, and a name worth asking origin
-/// for. A non-repo dir or an invalid name is left to the create, which fails
-/// it.
+/// repo root where it doesn't resolve locally, a name worth asking origin for,
+/// and an origin that is the remote to ask ([`origin_serves`]). Anything else
+/// is left to the create, which fails it "branch not found" (or refuses a
+/// `HEAD` alias).
 pub fn needs_fetch(repo_dir: &str, branch: &str) -> bool {
     crate::worktree::is_git_repo(repo_dir)
         && !crate::worktree::branch_ref_exists(repo_dir, branch)
         && origin_branch_name(branch).is_ok()
+        && origin_serves(repo_dir, branch)
+}
+
+/// Whether origin is the remote to fetch `branch` (as typed) from: an `origin`
+/// remote exists, and the first segment of `branch` names no other remote
+/// (`upstream/x` is upstream's `x`, not an origin branch named `upstream/x`).
+fn origin_serves(repo_dir: &str, branch: &str) -> bool {
+    let Ok(out) = Command::new("git").args(["-C", repo_dir, "remote"]).output() else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let remotes: Vec<&str> = text.lines().map(str::trim).collect();
+    let other = branch.split_once('/').is_some_and(|(first, _)| first != "origin" && remotes.contains(&first));
+    remotes.contains(&"origin") && !other
 }
 
 /// Make `branch` (as typed: `x` or `origin/x`) resolvable by
-/// `create_worktree_from_branch`. An invalid name is refused before anything
-/// else; a valid ref that already resolves locally is left alone, with no
-/// network call. Otherwise `x` is fetched from origin into
+/// `create_worktree_from_branch`. A non-repo dir and, before any ref lookup, a
+/// name origin can't serve are refused; a ref that already resolves locally is
+/// left alone, with no network call. Otherwise `x` is fetched from origin into
 /// `refs/remotes/origin/x`. Network on a miss: call it off the UI thread.
 pub fn ensure_branch_fetched(repo_dir: &str, branch: &str) -> Result<(), String> {
     // A non-repo subdir would otherwise walk up into a parent repo.
@@ -1102,7 +1135,52 @@ pub fn ensure_branch_fetched(repo_dir: &str, branch: &str) -> Result<(), String>
     if crate::worktree::branch_ref_exists(repo_dir, branch) {
         return Ok(());
     }
+    if !origin_serves(repo_dir, branch) {
+        return Err(format!("branch not found: {branch}"));
+    }
     fetch_origin_branch(repo_dir, name, &gh_bin())
+}
+
+/// The `-c` that lends gh's credential helper to a fetch from origin, scoped to
+/// origin's host, or `None` when gh holds no credentials meant for that host.
+/// gh's helper hands `GH_ENTERPRISE_TOKEN` to ANY host but github.com, so an
+/// unscoped helper would send a GHES token to, say, a GitLab origin.
+fn gh_credential_helper(repo_dir: &str, gh_bin: &str) -> Option<String> {
+    let (host, _) = origin_slug(repo_dir)?;
+    let gh_host = std::env::var("GH_HOST").ok();
+    gh_serves(&host, gh_host.as_deref(), &gh_hosts()).then(|| {
+        format!("credential.https://{host}.helper=!{} auth git-credential", shell_quote(gh_bin))
+    })
+}
+
+/// Whether gh holds credentials meant for `host` (lowercase, maybe with a
+/// `:port`): github.com, a GHE.com tenant, `$GH_HOST`, or a host gh is logged
+/// in to (`logged_in`, from its `hosts.yml`).
+fn gh_serves(host: &str, gh_host: Option<&str>, logged_in: &[String]) -> bool {
+    let bare = host.split(':').next().unwrap_or(host);
+    let named = |h: &str| h.eq_ignore_ascii_case(host) || h.eq_ignore_ascii_case(bare);
+    bare == "github.com"
+        || bare.ends_with(".ghe.com")
+        || gh_host.is_some_and(named)
+        || logged_in.iter().any(|h| named(h))
+}
+
+/// The hosts gh is logged in to: the top-level keys of its `hosts.yml`
+/// (`$GH_CONFIG_DIR`, else `$XDG_CONFIG_HOME/gh`, else `~/.config/gh`). Empty
+/// when there is none.
+fn gh_hosts() -> Vec<String> {
+    let env_dir = |var: &str| std::env::var_os(var).filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
+    let dir = env_dir("GH_CONFIG_DIR")
+        .or_else(|| env_dir("XDG_CONFIG_HOME").map(|d| d.join("gh")))
+        .or_else(|| env_dir("HOME").map(|h| h.join(".config/gh")));
+    let Some(text) = dir.and_then(|d| std::fs::read_to_string(d.join("hosts.yml")).ok()) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter(|l| !l.starts_with([' ', '\t', '#']))
+        .filter_map(|l| l.trim_end().strip_suffix(':'))
+        .map(|h| h.trim_matches(['"', '\'']).to_ascii_lowercase())
+        .collect()
 }
 
 /// Map a `run_gh` spawn/timeout failure onto its user-facing message. A non-zero
@@ -2451,6 +2529,7 @@ pub(crate) mod tests {
         git(&origin, &["checkout", "-q", "main"]);
         let dir = clone.to_str().unwrap();
         let base = tmp.path().join("state");
+        let specs = fetch_specs(&clone);
         for (i, (typed, local)) in [("cat-bot/run-1", "cat-bot/run-1"), ("origin/feat/b", "feat/b")]
             .into_iter()
             .enumerate()
@@ -2462,6 +2541,7 @@ pub(crate) mod tests {
             assert_eq!(checkout(&clone, &base, &format!("ws{i}"), typed), local);
             assert_eq!(upstream_of(&clone, local), format!("origin/{local}"));
         }
+        assert_eq!(fetch_specs(&clone), specs, "a full clone's refspec covers it: no widening");
     }
 
     #[test]
@@ -2524,10 +2604,54 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&plain).unwrap();
         init_repo(&plain);
         let dir = plain.to_str().unwrap();
-        for bad in ["a..b", "origin/"] {
+        for bad in ["a..b", "origin/", ".hidden", "a/x.lock"] {
             assert!(!needs_fetch(dir, bad), "{bad}");
             let err = ensure_branch_fetched(dir, bad).unwrap_err();
             assert_eq!(err, format!("branch not found: {bad}"));
+        }
+        // No origin to ask: "not found", not git's "'origin' does not appear
+        // to be a git repository".
+        assert!(!needs_fetch(dir, "ghost"));
+        assert_eq!(ensure_branch_fetched(dir, "ghost").unwrap_err(), "branch not found: ghost");
+    }
+
+    #[test]
+    fn another_remotes_branch_is_never_fetched_from_origin() {
+        // `upstream/x` names upstream's `x`: even with origin holding a branch
+        // literally named `upstream/x`, kommand0 must not fetch that instead.
+        let tmp = TempDir::new().unwrap();
+        let (origin, clone) = issue_fixture(tmp.path());
+        git(&origin, &["branch", "upstream/x", "HEAD"]);
+        git(&clone, &["remote", "add", "upstream", origin.to_str().unwrap()]);
+        let dir = clone.to_str().unwrap();
+        for typed in ["upstream/x", "upstream/HEAD"] {
+            assert!(!needs_fetch(dir, typed), "{typed}");
+        }
+        assert_eq!(ensure_branch_fetched(dir, "upstream/x").unwrap_err(), "branch not found: upstream/x");
+        assert!(!crate::worktree::verify_ref(dir, "refs/remotes/origin/upstream/x"), "nothing fetched");
+        // `origin/...` stays origin's, whatever other remotes exist.
+        assert!(needs_fetch(dir, "origin/upstream/x"));
+    }
+
+    #[test]
+    fn gh_lends_its_credentials_only_to_its_own_hosts() {
+        let none: &[String] = &[];
+        let logged_in = ["ghe.corp.example".to_string()];
+        // (origin host, $GH_HOST, hosts gh is logged in to, gh's helper added)
+        let rows: &[(&str, Option<&str>, &[String], bool)] = &[
+            ("github.com", None, none, true),
+            ("acme.ghe.com", None, none, true),
+            ("ghe.corp.example", None, &logged_in, true),
+            ("ghe.corp.example:8443", None, &logged_in, true),
+            ("ghe.corp.example", Some("GHE.corp.example"), none, true),
+            // gh would answer these with GH_ENTERPRISE_TOKEN.
+            ("gitlab.example.com", None, none, false),
+            ("gitlab.example.com", Some("ghe.corp.example"), &logged_in, false),
+            ("github.com.evil.example", None, none, false),
+            ("notghe.com", None, none, false),
+        ];
+        for (host, gh_host, known, want) in rows {
+            assert_eq!(gh_serves(host, *gh_host, known), *want, "{host} {gh_host:?}");
         }
     }
 
@@ -2540,7 +2664,17 @@ pub(crate) mod tests {
         let tmp = TempDir::new().unwrap();
         let (_origin, clone) = issue_fixture(tmp.path());
         git(&clone, &["symbolic-ref", "refs/remotes/origin/head", "refs/remotes/origin/main"]);
-        let rows = [("origin/HEAD", "HEAD"), ("head", "head"), ("origin/head", "head")];
+        // Another remote's alias too (`upstream/head` IS `upstream/HEAD` on
+        // a case-insensitive filesystem; the explicit symref makes it so here).
+        git(&clone, &["symbolic-ref", "refs/remotes/upstream/HEAD", "refs/remotes/origin/main"]);
+        git(&clone, &["symbolic-ref", "refs/remotes/upstream/head", "refs/remotes/origin/main"]);
+        let rows = [
+            ("origin/HEAD", "HEAD"),
+            ("head", "head"),
+            ("origin/head", "head"),
+            ("upstream/HEAD", "HEAD"),
+            ("upstream/head", "head"),
+        ];
         for (i, (typed, name)) in rows.into_iter().enumerate() {
             match crate::worktree::create_worktree_from_branch(
                 clone.to_str().unwrap(),
@@ -2551,7 +2685,10 @@ pub(crate) mod tests {
             ) {
                 crate::worktree::WorktreeResult::Fallback { reason } => assert_eq!(
                     reason,
-                    format!("refusing branch {name}: it aliases the remote's HEAD")
+                    format!(
+                        "refusing branch {name}: a remote branch named HEAD (in any case) is \
+                         the remote's HEAD on a case-insensitive filesystem"
+                    )
                 ),
                 crate::worktree::WorktreeResult::Created { branch_name, .. } => {
                     panic!("{typed}: checked out {branch_name}")
@@ -2578,7 +2715,20 @@ pub(crate) mod tests {
 
     #[test]
     fn only_a_name_unlike_head_is_fetchable_from_origin() {
-        let cases = [("main", true), ("HEADer", true), ("HEAD", false), ("head", false), ("Head", false)];
+        let cases = [
+            ("main", true),
+            ("HEADer", true),
+            ("a.b/c.d", true),
+            ("x.lockfile", true),
+            ("HEAD", false),
+            ("head", false),
+            ("Head", false),
+            // Components git refuses: these would fail the refspec raw.
+            (".hidden", false),
+            ("a/.b", false),
+            ("foo.lock", false),
+            ("a.lock/b", false),
+        ];
         for (input, want) in cases {
             assert_eq!(is_origin_fetchable(input), want, "{input:?}");
         }
@@ -2600,7 +2750,8 @@ pub(crate) mod tests {
         git(&clone, &["symbolic-ref", "refs/remotes/origin/head", "refs/remotes/origin/main"]);
         let main = rev_parse(&clone, "refs/remotes/origin/main");
         let dir = clone.to_str().unwrap();
-        let refusal = "refusing branch head: it aliases the remote's HEAD";
+        let refusal = "refusing branch head: a remote branch named HEAD (in any case) is the \
+                       remote's HEAD on a case-insensitive filesystem";
         assert_eq!(ensure_branch_fetched(dir, "head").unwrap_err(), refusal);
         // The issue path's fetch refuses it too, before running git.
         assert_eq!(fetch_origin_branch(dir, "head", "gh").unwrap_err(), refusal);

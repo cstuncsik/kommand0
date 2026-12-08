@@ -143,14 +143,14 @@ pub(crate) enum ModalState {
         name: String,
     },
     /// A background request is in flight: with `branch` `None`, a `gh issue
-    /// develop` lookup for `issue`; with `Some(b)`, a fetch of
-    /// [`fetch_ref`]`(issue, b)` from origin (`issue` holds the Name field).
-    /// Nothing is editable: Esc stops kommand0 waiting, every other key is
-    /// swallowed.
+    /// develop` lookup for the issue `input` names; with `Some(b)`, a fetch of
+    /// [`fetch_ref`]`(input, b)` from origin. `input` is the Name field as
+    /// typed, `b` the Branch field (empty for a `/` name). Nothing is
+    /// editable: Esc stops kommand0 waiting, every other key is swallowed.
     ResolvingIssue {
         repo_id: String,
         repo_name: String,
-        issue: String,
+        input: String,
         branch: Option<String>,
     },
     /// A workspace create is making its git worktree in the background.
@@ -161,10 +161,20 @@ pub(crate) enum ModalState {
     },
 }
 
-/// The branch a branch-fetch request targets: the Branch field when filled,
-/// else the Name field (the slash-name path).
-pub(crate) fn fetch_ref<'a>(issue: &'a str, branch: &'a str) -> &'a str {
-    if branch.is_empty() { issue } else { branch }
+/// The branch a submitted Add Workspace checks out (fetched first when only
+/// origin has it): the Branch field when filled, else the Name field (the
+/// slash-name path).
+pub(crate) fn fetch_ref<'a>(input: &'a str, branch: &'a str) -> &'a str {
+    if branch.is_empty() { input } else { branch }
+}
+
+/// The workspace name and checkout target of an Add Workspace submit that
+/// checks a branch out: the target is [`fetch_ref`], and the Name names the
+/// workspace only beside a filled Branch field (for a `/` name or a blank
+/// Name, core derives it from the branch).
+pub(crate) fn submitted_branch(input: &str, branch: &str) -> (Option<String>, String) {
+    let ws_name = (!branch.is_empty() && !input.is_empty()).then(|| input.to_string());
+    (ws_name, fetch_ref(input, branch).to_string())
 }
 
 impl ModalState {
@@ -1274,8 +1284,8 @@ pub(crate) fn render_modal(frame: &mut ratatui::Frame, modal: &ModalState, theme
             // may imply it does.
             let (message, footer) = match modal {
                 // A branch fetch: no remote write, so no GitHub notice.
-                ModalState::ResolvingIssue { issue, branch: Some(b), .. } => {
-                    let r = fetch_ref(issue, b);
+                ModalState::ResolvingIssue { input, branch: Some(b), .. } => {
+                    let r = fetch_ref(input, b);
                     let r = kommand0_core::origin_branch_name(r).unwrap_or(r);
                     (
                         vec![Line::styled(
@@ -1286,7 +1296,7 @@ pub(crate) fn render_modal(frame: &mut ratatui::Frame, modal: &ModalState, theme
                     )
                 }
                 // Name the target: this can perform a remote write.
-                ModalState::ResolvingIssue { issue, .. } => (
+                ModalState::ResolvingIssue { input: issue, .. } => (
                     vec![
                         Line::styled(
                             format!("Resolving issue {issue} on {repo_name}'s origin."),
@@ -1705,7 +1715,7 @@ mod tests {
         let resolving = || ModalState::ResolvingIssue {
             repo_id: "r1".into(),
             repo_name: "demo".into(),
-            issue: "123".into(),
+            input: "123".into(),
             branch: None,
         };
         let mut modal = resolving();

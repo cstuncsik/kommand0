@@ -86,8 +86,12 @@ mod tests {
         let (mut state, _) = make_state_with_repo(&tmp);
         // Names that would escape the worktrees dir, trip git arg parsing, or
         // that git refuses as bare branch names (HEAD, @), and HEAD in any
-        // case (on a case-insensitive filesystem `head` aliases origin/HEAD).
-        for bad in ["", "   ", ".", "..", "../escape", "a/b", "a\\b", "-rf", "HEAD", "head", "Head", "@"] {
+        // case or with accents (the branch is the accent-stripped name, and on
+        // a case-insensitive filesystem a `head` branch aliases HEAD).
+        for bad in [
+            "", "   ", ".", "..", "../escape", "a/b", "a\\b", "-rf", "HEAD", "head", "Head", "h\u{e9}ad",
+            "H\u{c9}AD", "@",
+        ] {
             let err = state
                 .create_workspace_with_base(Some(bad), "myapp", tmp.path())
                 .unwrap_err();
@@ -96,8 +100,12 @@ mod tests {
                 "{bad:?} should be rejected, got: {err}"
             );
         }
-        // A dot or internal dash in an otherwise plain name is still fine.
+        // A dot or internal dash in an otherwise plain name is still fine, as
+        // are accented names that only start like HEAD.
         assert!(state.create_workspace_with_base(Some("feat.v2"), "myapp", tmp.path()).is_ok());
+        for ok in ["h\u{e9}ads", "t\u{ea}te", "ahead"] {
+            assert!(state.validate_new_workspace_name(ok, "myapp").is_ok(), "{ok}");
+        }
         assert!(state.create_workspace_with_base(Some("my-feature"), "myapp", tmp.path()).is_ok());
     }
 
