@@ -424,7 +424,8 @@ only `origin` has) don't prompt, Git Credential Manager included
 (`GCM_INTERACTIVE=never`), unless your own ssh command asks to
 (`-oBatchMode=no`): a prompt would hang behind the TUI. Over https, gh's
 credentials are tried after your own helpers, but only for a GitHub origin
-(github.com, a GHE.com tenant, `$GH_HOST`, or a host `gh auth login` knows). It adds batch mode and keepalives to the ssh command
+(github.com, a GHE.com tenant, `$GH_HOST`, a host `gh auth login` knows, or,
+for an issue's linked branch, the host gh just answered for). It adds batch mode and keepalives to the ssh command
 (`-oServerAliveInterval=10 -oServerAliveCountMax=3 -oBatchMode=yes`; `GIT_SSH`
 is honored, and a plink or `simple` variant gets none), so load a
 passphrase-protected key with `ssh-add`. These options win over

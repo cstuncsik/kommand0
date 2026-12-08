@@ -462,16 +462,21 @@ enum BranchRef {
 /// fetch rules ([`crate::git::is_origin_fetchable`]) are for names that
 /// reach a refspec. `Err` is the user-facing reason.
 fn resolve_branch_ref(repo_path: &str, branch_ref: &str) -> Result<BranchRef, String> {
+    let not_found = || format!("branch not found: {branch_ref}");
+    // git creates a branch `@`, but it is rev-parse shorthand for HEAD and
+    // cleanup refuses to delete it, so it is never checked out, local or not.
+    let bare = branch_ref.strip_prefix("origin/").unwrap_or(branch_ref);
+    if bare == "@" {
+        return Err(not_found());
+    }
     if verify_ref(repo_path, &format!("refs/heads/{branch_ref}")) {
         return Ok(BranchRef::Local(branch_ref.to_string()));
     }
     // A `head` typed with or without `origin/` is refused even with no alias
     // ref around, so the message doesn't depend on the filesystem.
-    let bare = branch_ref.strip_prefix("origin/").unwrap_or(branch_ref);
     if let Some(refusal) = crate::git::head_alias_refusal(bare) {
         return Err(refusal);
     }
-    let not_found = || format!("branch not found: {branch_ref}");
     let (local, upstream) = if verify_ref(repo_path, &format!("refs/remotes/{branch_ref}")) {
         // e.g. "origin/feat/x" -> local "feat/x"
         let local = branch_ref.split_once('/').map(|(_, r)| r).unwrap_or(branch_ref);
@@ -484,8 +489,6 @@ fn resolve_branch_ref(repo_path: &str, branch_ref: &str) -> Result<BranchRef, St
     if let Some(refusal) = crate::git::head_alias_refusal(&local) {
         return Err(refusal);
     }
-    // git creates a local `@`, but it is rev-parse shorthand for HEAD, and
-    // cleanup refuses to delete it.
     if local == "@" {
         return Err(not_found());
     }
@@ -1231,18 +1234,44 @@ mod tests {
     }
 
     #[test]
-    fn a_remote_at_sign_is_never_adopted() {
+    fn a_typed_head_is_refused_with_no_alias_ref_around() {
+        // No remote at all, so only the typed-name rule can answer: the same
+        // refusal on every filesystem.
+        let repo = TempDir::new().unwrap();
+        init_git_repo(repo.path());
+        let rp = repo.path().to_str().unwrap();
+        let base = TempDir::new().unwrap();
+        for typed in ["head", "origin/Head"] {
+            let name = typed.strip_prefix("origin/").unwrap_or(typed);
+            match create_worktree_from_branch(rp, "r1", "ws", base.path(), typed) {
+                WorktreeResult::Fallback { reason } => {
+                    assert_eq!(Some(reason), crate::git::head_alias_refusal(name), "{typed}")
+                }
+                WorktreeResult::Created { branch_name, .. } => panic!("{typed}: adopted {branch_name}"),
+            }
+        }
+    }
+
+    #[test]
+    fn an_at_sign_branch_is_never_checked_out() {
         let repo = TempDir::new().unwrap();
         init_git_repo(repo.path());
         let rp = repo.path().to_str().unwrap();
         Command::new("git").args(["-C", rp, "remote", "add", "origin", rp]).output().unwrap();
         Command::new("git").args(["-C", rp, "update-ref", "refs/remotes/origin/@", "HEAD"]).output().unwrap();
+        Command::new("git").args(["-C", rp, "update-ref", "refs/remotes/upstream/@", "HEAD"]).output().unwrap();
         let base = TempDir::new().unwrap();
-        for typed in ["@", "origin/@"] {
+        for typed in ["@", "origin/@", "upstream/@"] {
             match create_worktree_from_branch(rp, "r1", "ws", base.path(), typed) {
                 WorktreeResult::Fallback { reason } => assert_eq!(reason, format!("branch not found: {typed}")),
                 WorktreeResult::Created { branch_name, .. } => panic!("{typed}: adopted {branch_name}"),
             }
+        }
+        // A local `@` (git creates one) is refused too: cleanup can't delete it.
+        Command::new("git").args(["-C", rp, "update-ref", "refs/heads/@", "HEAD"]).output().unwrap();
+        match create_worktree_from_branch(rp, "r1", "ws", base.path(), "@") {
+            WorktreeResult::Fallback { reason } => assert_eq!(reason, "branch not found: @"),
+            WorktreeResult::Created { .. } => panic!("checked out a local @"),
         }
     }
 
@@ -1334,6 +1363,8 @@ mod tests {
             assert!(line.starts_with("0||"), "no terminal prompt and no askpass helper: {line}");
             let fields: Vec<&str> = line.split('|').collect();
             assert!(fields[2].contains("BatchMode=yes"), "ssh can't prompt: {line}");
+            // (Proves the set only when the developer's shell doesn't export
+            // GCM_INTERACTIVE=never itself; CI's doesn't.)
             assert_eq!(fields[4], "never", "nor Git Credential Manager: {line}");
             if !user_time {
                 assert_ne!(fields[3], "UNSET", "a stalled https transfer gives up: {line}");

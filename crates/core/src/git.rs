@@ -873,7 +873,14 @@ fn origin_slug(repo_dir: &str) -> Option<(String, String)> {
     };
     let mut parts = path.split('/');
     let (owner, repo) = (parts.next()?, parts.next()?);
-    if parts.next().is_some() || host.is_empty() || owner.is_empty() || repo.is_empty() {
+    // An `@` or `:` left in owner/repo is a mangled URL (an unencoded `/` in
+    // a password): GitHub allows neither, and the slug must never carry a token.
+    if parts.next().is_some()
+        || host.is_empty()
+        || owner.is_empty()
+        || repo.is_empty()
+        || format!("{owner}{repo}").contains(['@', ':'])
+    {
         return None;
     }
     Some((
@@ -977,15 +984,15 @@ fn refuse_diverged_local(repo_dir: &str, branch: &str) -> Result<(), String> {
 /// wrong commit. Runs after the name gate: the branch reaches a refspec here.
 /// A `--single-branch` clone is widened later, by the checkout itself, so a
 /// branch that turns out not to exist never touches the remote's config.
-/// `pinned_host`: the host gh just answered for, one it holds credentials for
+/// `gh_proven_host`: the host gh just answered for, one it holds credentials for
 /// (see [`fetch_origin_branch`]).
 fn prepare_linked_branch(
     repo_dir: &str,
     branch: &str,
     gh_bin: &str,
-    pinned_host: Option<&str>,
+    gh_proven_host: Option<&str>,
 ) -> Result<(), String> {
-    fetch_origin_branch(repo_dir, branch, gh_bin, pinned_host)?;
+    fetch_origin_branch(repo_dir, branch, gh_bin, gh_proven_host)?;
     // `create_worktree_from_branch` resolves `refs/remotes/<ref>` BEFORE
     // `refs/remotes/origin/<ref>`, so a linked branch named `alice/fix` would
     // adopt remote `alice`'s `fix` instead. Only an existing ref shadows, hence
@@ -1069,8 +1076,8 @@ pub(crate) fn fetch_origin_branch(
             let detail = cause.map(str::to_string).unwrap_or_else(|| last_line(&o.stderr));
             // Say why gh's login didn't help, when it was held back.
             let hint = if helper.is_none() && detail.contains("could not read Username") {
-                " (kommand0 lends gh's credentials only to github.com, a GHE.com tenant, \
-                 $GH_HOST, or a host `gh auth login` knows)"
+                " (gh's credentials are lent only to a host gh is set up for: `GH_HOST` or \
+                 `gh auth login --hostname`)"
             } else {
                 ""
             };
@@ -1175,9 +1182,9 @@ pub fn ensure_branch_fetched(repo_dir: &str, branch: &str) -> Result<(), String>
 /// origin's host (https only: no token over plain http), or `None` when gh
 /// holds no credentials meant for that host. gh's helper hands
 /// `GH_ENTERPRISE_TOKEN` to ANY host but github.com, so an unscoped helper
-/// would send a GHES token to, say, a GitLab origin. `proven_host`: a host gh
+/// would send a GHES token to, say, a GitLab origin. `gh_proven_host`: a host gh
 /// already answered for, which counts only if origin still points there.
-fn gh_credential_helper(repo_dir: &str, gh_bin: &str, proven_host: Option<&str>) -> Option<String> {
+fn gh_credential_helper(repo_dir: &str, gh_bin: &str, gh_proven_host: Option<&str>) -> Option<String> {
     let (host, _) = origin_slug(repo_dir)?;
     // The host lands in a `-c` KEY, and git splits `-c` at the first `=`: a
     // crafted origin host (`…:443.helper=!sh<x;`) would otherwise inject a
@@ -1192,7 +1199,7 @@ fn gh_credential_helper(repo_dir: &str, gh_bin: &str, proven_host: Option<&str>)
         return None;
     }
     let gh_host = std::env::var("GH_HOST").ok();
-    (proven_host == Some(host.as_str()) || gh_serves(&host, gh_host.as_deref(), &gh_hosts())).then(|| {
+    (gh_proven_host == Some(host.as_str()) || gh_serves(&host, gh_host.as_deref(), &gh_hosts())).then(|| {
         format!("credential.https://{host}.helper=!{} auth git-credential", shell_quote(gh_bin))
     })
 }
@@ -1217,9 +1224,13 @@ fn gh_hosts() -> Vec<String> {
     let dir = env_dir("GH_CONFIG_DIR")
         .or_else(|| env_dir("XDG_CONFIG_HOME").map(|d| d.join("gh")))
         .or_else(|| dirs::home_dir().map(|h| h.join(".config/gh")));
-    let Some(text) = dir.and_then(|d| std::fs::read_to_string(d.join("hosts.yml")).ok()) else {
-        return Vec::new();
-    };
+    dir.and_then(|d| std::fs::read_to_string(d.join("hosts.yml")).ok())
+        .map(|text| parse_gh_hosts(&text))
+        .unwrap_or_default()
+}
+
+/// The top-level keys of a gh `hosts.yml`: one host per unindented `key:` line.
+fn parse_gh_hosts(text: &str) -> Vec<String> {
     text.lines()
         .filter(|l| !l.starts_with([' ', '\t', '#']))
         .filter_map(|l| l.trim_end().strip_suffix(':'))
@@ -2643,16 +2654,17 @@ pub(crate) mod tests {
         assert!(err.contains("couldn't fetch ghost"), "{err}");
         assert!(err.contains("couldn't find remote ref"), "{err}");
 
-        // An invalid name never reaches a fetch (there is no origin to fail on).
+        // An invalid name never reaches a fetch, origin or not.
         let plain = tmp.path().join("plain");
         std::fs::create_dir_all(&plain).unwrap();
         init_repo(&plain);
-        let dir = plain.to_str().unwrap();
         for bad in ["a..b", "origin/", ".hidden", "a/x.lock"] {
+            let dir = clone.to_str().unwrap();
             assert!(!needs_fetch(dir, bad), "{bad}");
             let err = ensure_branch_fetched(dir, bad).unwrap_err();
             assert_eq!(err, format!("branch not found: {bad}"));
         }
+        let dir = plain.to_str().unwrap();
         // No origin to ask: "not found", not git's "'origin' does not appear
         // to be a git repository".
         assert!(!needs_fetch(dir, "ghost"));
@@ -2715,6 +2727,10 @@ pub(crate) mod tests {
             // An `@` in the path doesn't make github.com the host.
             ("https://evil.example/x@github.com/o/r", None),
             ("https://github.com:44x/o/r", None),
+            // Passes gh_serves (a GHE.com tenant), so only the name check stops it.
+            ("https://x=y.ghe.com/o/r", None),
+            // A password with an unencoded `/` must not leak into the slug.
+            ("https://user:p/ss@github.com/o/r", None),
         ];
         for (url, host) in rows {
             git(tmp.path(), &["remote", "set-url", "origin", url]);
@@ -2724,6 +2740,15 @@ pub(crate) mod tests {
             let parsed = origin_slug(dir).map(|(h, _)| h);
             assert_eq!(gh_credential_helper(dir, "gh", parsed.as_deref()), want, "{url}");
         }
+    }
+
+    #[test]
+    fn gh_hosts_are_the_top_level_keys_of_hosts_yml() {
+        let yml = "github.com:\n    users:\n        me:\n            oauth_token: x\n    \
+                   git_protocol: https\n    user: me\n# a comment\n\"GHE.Corp.example\":\r\n    \
+                   user: me\r\nacme.ghe.com:\n";
+        assert_eq!(parse_gh_hosts(yml), ["github.com", "ghe.corp.example", "acme.ghe.com"]);
+        assert!(parse_gh_hosts("").is_empty());
     }
 
     #[test]
@@ -2740,6 +2765,10 @@ pub(crate) mod tests {
             // gh would answer these with GH_ENTERPRISE_TOKEN.
             ("gitlab.example.com", None, none, false),
             ("gitlab.example.com", Some("ghe.corp.example"), &logged_in, false),
+            // Deliberate: a GHES host gh only reaches through GH_ENTERPRISE_TOKEN
+            // (no GH_HOST, no login) is indistinguishable from a GitLab one.
+            // The issue path passes it as proven instead.
+            ("ghe.corp.example", None, none, false),
             ("github.com.evil.example", None, none, false),
             ("notghe.com", None, none, false),
         ];
