@@ -1,0 +1,19 @@
+crates/core/src/git.rs
+  s_9fd4f18a144181::t_92166872696f2b 853-857,1083-1085,1196,1205-1216,2740-2745
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "9c48ecddde0620c81e774967879e0ffbb13d4dfe",
+  "prompts": {},
+  "sessions": {
+    "s_9fd4f18a144181": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "46790899-37d3-4dbf-b312-ebaaccf8090a",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Csaba Tuncsik <csaba.tuncsik@gmail.com>"
+    }
+  }
+}
