@@ -1015,7 +1015,7 @@ pub(crate) fn is_origin_fetchable(branch: &str) -> bool {
 /// other name: "branch not found" would be a lie, the ref is there.
 pub(crate) fn head_alias_refusal(name: &str) -> Option<String> {
     name.eq_ignore_ascii_case("HEAD")
-        .then(|| format!("refusing branch {name}: on origin it aliases origin/HEAD"))
+        .then(|| format!("refusing branch {name}: it aliases the remote's HEAD"))
 }
 
 /// The origin branch a typed ref names: `x` for `x` or `origin/x`. `Err` with
@@ -2445,7 +2445,7 @@ pub(crate) mod tests {
             ) {
                 crate::worktree::WorktreeResult::Fallback { reason } => assert_eq!(
                     reason,
-                    format!("refusing branch {name}: on origin it aliases origin/HEAD")
+                    format!("refusing branch {name}: it aliases the remote's HEAD")
                 ),
                 crate::worktree::WorktreeResult::Created { branch_name, .. } => {
                     panic!("{typed}: checked out {branch_name}")
@@ -2494,7 +2494,7 @@ pub(crate) mod tests {
         git(&clone, &["symbolic-ref", "refs/remotes/origin/head", "refs/remotes/origin/main"]);
         let main = rev_parse(&clone, "refs/remotes/origin/main");
         let dir = clone.to_str().unwrap();
-        let refusal = "refusing branch head: on origin it aliases origin/HEAD";
+        let refusal = "refusing branch head: it aliases the remote's HEAD";
         assert_eq!(ensure_branch_fetched(dir, "head").unwrap_err(), refusal);
         // The issue path's fetch refuses it too, before running git.
         assert_eq!(fetch_origin_branch(dir, "head", "gh").unwrap_err(), refusal);
