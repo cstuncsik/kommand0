@@ -17,6 +17,9 @@ All notable changes to kommand0 are documented here. The format is based on
   they are.)
 - kommand0's fetches and `gh` calls no longer let Git Credential Manager open
   its GUI prompt.
+- A branch named `head` (in any letter case) can no longer be checked out from
+  origin or fetched: on a case-insensitive filesystem it aliases `origin/HEAD`,
+  and fetching it could move origin's default branch.
 
 ## [0.32.0] - 2026-10-21
 
