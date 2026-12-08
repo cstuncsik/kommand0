@@ -40,10 +40,11 @@ pub struct BranchStatus {
 ///
 /// Returns `None` if the directory isn't a git repo or git fails to run. The
 /// porcelain v2 format is stable and locale-independent; this parser tolerates
-/// missing fields (a degraded field, never a panic).
+/// missing fields (a degraded field, never a panic). A background poll must
+/// never take `index.lock`, so this runs with `--no-optional-locks`.
 pub fn branch_status(working_dir: &str) -> Option<BranchStatus> {
     let out = Command::new("git")
-        .args(["-C", working_dir, "status", "--porcelain=v2", "--branch"])
+        .args(["--no-optional-locks", "-C", working_dir, "status", "--porcelain=v2", "--branch"])
         .output()
         .ok()?;
     if !out.status.success() {
@@ -319,7 +320,7 @@ const SSH_OPTS: &str = "-oServerAliveInterval=10 -oServerAliveCountMax=3 -oBatch
 /// variable only when the user set neither it nor its `http.lowSpeed*` key
 /// (for any URL), which the variable would override; git needs both for a
 /// limit, so one they set still gets the other.
-fn http_stall(repo_dir: &str) -> Vec<(&'static str, &'static str)> {
+pub(crate) fn http_stall(repo_dir: &str) -> Vec<(&'static str, &'static str)> {
     let configured = Command::new("git")
         .args(["-C", repo_dir, "config", "--get-regexp", r"^http\..*lowspeed(limit|time)$"])
         .env_remove("GIT_CONFIG")
@@ -362,7 +363,7 @@ fn stall_env(limit_set: bool, time_set: bool) -> Vec<(&'static str, &'static str
 /// ssh takes the FIRST value of a repeated option, so someone who has already
 /// put an explicit `-oBatchMode=no` in their own command keeps it, and their
 /// choice to be prompted stands.
-fn batch_ssh_command(repo_dir: &str) -> String {
+pub(crate) fn batch_ssh_command(repo_dir: &str) -> String {
     let env = std::env::var("GIT_SSH_COMMAND").ok();
     // Only read the config when the environment doesn't already decide it.
     let cfg = env
@@ -550,8 +551,39 @@ pub struct PrStatus {
 /// returns an empty map on any gh failure (not installed, not authenticated, not
 /// a gh-recognised repo) or parse error. Shells out to `gh` (a network call), so
 /// callers should run it off the UI thread — like [`branch_status`].
-pub fn pr_statuses(repo_dir: &str) -> std::collections::HashMap<String, PrStatus> {
-    pr_statuses_with(repo_dir, &gh_bin())
+///
+/// `branches` are the workspace branches the caller wants. One that isn't among
+/// the repo's 100 newest PRs (a busy repo's 100 can span only hours) is looked
+/// up again among the user's own PRs (`--author @me`), a second call made only
+/// when something is missing.
+pub fn pr_statuses(repo_dir: &str, branches: &[String]) -> std::collections::HashMap<String, PrStatus> {
+    pr_statuses_with(repo_dir, &gh_bin(), branches)
+}
+
+/// The URL of the PR for the branch checked out in `worktree_dir`, asked of
+/// gh directly (`gh pr view`), so it finds the PR however busy the repo is,
+/// whoever opened it, and under the branch's pushed name. `Err` is one line
+/// for the user (gh's own reason, e.g. no PR for the branch). Shells out to
+/// `gh` (a network call): run it off the UI thread.
+pub fn pr_url(worktree_dir: &str) -> Result<String, String> {
+    pr_url_with(worktree_dir, &gh_bin())
+}
+
+fn pr_url_with(worktree_dir: &str, gh_bin: &str) -> Result<String, String> {
+    let out = run_gh(gh_bin, worktree_dir, &["pr", "view", "--json", "url", "--jq", ".url"])
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => "gh CLI not found".to_string(),
+            std::io::ErrorKind::TimedOut => "gh timed out: check your network".to_string(),
+            _ => format!("couldn't run gh: {e}"),
+        })?;
+    if !out.status.success() {
+        return Err(last_line(&out.stderr));
+    }
+    let url = last_line(&out.stdout);
+    if url.is_empty() {
+        return Err("gh returned no PR url".to_string());
+    }
+    Ok(url)
 }
 
 /// Classify a single `statusCheckRollup` item as (is_failure, is_pending). A
@@ -604,28 +636,44 @@ fn aggregate_checks(rollup: &serde_json::Value) -> PrChecks {
 
 /// [`pr_statuses`] with the `gh` binary injected, so tests can pass a stub path
 /// instead of mutating the process environment.
-fn pr_statuses_with(repo_dir: &str, gh_bin: &str) -> std::collections::HashMap<String, PrStatus> {
+fn pr_statuses_with(
+    repo_dir: &str,
+    gh_bin: &str,
+    branches: &[String],
+) -> std::collections::HashMap<String, PrStatus> {
     let mut map = std::collections::HashMap::new();
-    let out = match run_gh(
-        gh_bin,
-        repo_dir,
-        &[
-            "pr",
-            "list",
-            "--state",
-            "all",
-            "--limit",
-            "100",
-            "--json",
-            "number,headRefName,state,url,reviewDecision,statusCheckRollup",
-        ],
-    ) {
+    // A failed first call (gh missing, not authed, not a gh repo) skips the second.
+    if add_pr_list(repo_dir, gh_bin, &[], &mut map) && branches.iter().any(|b| !map.contains_key(b)) {
+        add_pr_list(repo_dir, gh_bin, &["--author", "@me"], &mut map);
+    }
+    map
+}
+
+/// One `gh pr list` (plus `extra` args) merged into `map`. Returns false when gh
+/// fails or prints something unparseable.
+fn add_pr_list(
+    repo_dir: &str,
+    gh_bin: &str,
+    extra: &[&str],
+    map: &mut std::collections::HashMap<String, PrStatus>,
+) -> bool {
+    let mut args = vec![
+        "pr",
+        "list",
+        "--state",
+        "all",
+        "--limit",
+        "100",
+        "--json",
+        "number,headRefName,state,url,reviewDecision,statusCheckRollup",
+    ];
+    args.extend_from_slice(extra);
+    let out = match run_gh(gh_bin, repo_dir, &args) {
         Ok(o) if o.status.success() => o,
-        // Any failure (gh missing, not authed, not a gh repo) → empty map.
-        _ => return map,
+        _ => return false,
     };
     let Ok(prs) = serde_json::from_slice::<Vec<serde_json::Value>>(&out.stdout) else {
-        return map;
+        return false;
     };
     for pr in prs {
         let Some(branch) = pr.get("headRefName").and_then(|v| v.as_str()) else {
@@ -665,7 +713,7 @@ fn pr_statuses_with(repo_dir: &str, gh_bin: &str) -> std::collections::HashMap<S
             })
             .or_insert(status);
     }
-    map
+    true
 }
 
 /// Whether `a` should replace `b` as the PR shown for a shared branch name.
@@ -1397,6 +1445,29 @@ pub(crate) mod tests {
         assert_eq!(s.behind, 0);
     }
 
+    #[test]
+    fn branch_status_leaves_the_index_alone() {
+        let tmp = TempDir::new().unwrap();
+        init_repo(tmp.path());
+        // Stale stat data on an unchanged file: a status that may take the
+        // optional lock refreshes it by rewriting the index.
+        let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(tmp.path().join("a.txt"))
+            .unwrap()
+            .set_modified(hour_ago)
+            .unwrap();
+        let index = tmp.path().join(".git/index");
+        let before = std::fs::read(&index).unwrap();
+
+        branch_status(tmp.path().to_str().unwrap()).unwrap();
+        assert_eq!(std::fs::read(&index).unwrap(), before, "branch_status rewrote the index");
+
+        git(tmp.path(), &["status"]);
+        assert_ne!(std::fs::read(&index).unwrap(), before, "a plain status refreshes the index");
+    }
+
     /// Write an executable shell stub at `path` with the given body.
     fn write_stub(path: &Path, body: &str) {
         std::fs::write(path, body).unwrap();
@@ -1648,7 +1719,7 @@ pub(crate) mod tests {
         let tmp = TempDir::new().unwrap();
         let gh = tmp.path().join("gh");
         gh_list_stub(&gh, json);
-        let m = pr_statuses_with(tmp.path().to_str().unwrap(), gh.to_str().unwrap());
+        let m = pr_statuses_with(tmp.path().to_str().unwrap(), gh.to_str().unwrap(), &[]);
 
         assert_eq!(m.len(), 9);
 
@@ -1703,7 +1774,7 @@ pub(crate) mod tests {
         let tmp = TempDir::new().unwrap();
         let gh = tmp.path().join("gh");
         gh_list_stub(&gh, json);
-        let m = pr_statuses_with(tmp.path().to_str().unwrap(), gh.to_str().unwrap());
+        let m = pr_statuses_with(tmp.path().to_str().unwrap(), gh.to_str().unwrap(), &[]);
         assert_eq!(m["kommand0/feat"].number, 20, "the open PR wins over the merged one");
         assert_eq!(m["kommand0/feat"].state, PrState::Open);
     }
@@ -1718,14 +1789,49 @@ pub(crate) mod tests {
         let tmp = TempDir::new().unwrap();
         let gh = tmp.path().join("gh");
         gh_list_stub(&gh, json);
-        let m = pr_statuses_with(tmp.path().to_str().unwrap(), gh.to_str().unwrap());
+        let m = pr_statuses_with(tmp.path().to_str().unwrap(), gh.to_str().unwrap(), &[]);
         assert_eq!(m["br"].checks, PrChecks::Failing);
+    }
+
+    #[test]
+    fn pr_url_returns_the_url_or_ghs_reason() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let gh = tmp.path().join("gh");
+        write_stub(&gh, "#!/bin/sh\n[ \"$1 $2\" = \"pr view\" ] && echo https://x/5\n");
+        assert_eq!(pr_url_with(dir, gh.to_str().unwrap()), Ok("https://x/5".to_string()));
+        write_stub(&gh, "#!/bin/sh\necho 'no pull requests found for branch \"b\"' >&2\nexit 1\n");
+        assert_eq!(
+            pr_url_with(dir, gh.to_str().unwrap()),
+            Err("no pull requests found for branch \"b\"".to_string())
+        );
+        assert!(pr_url_with(dir, "/nonexistent/definitely/not/gh").is_err());
+    }
+
+    #[test]
+    fn pr_statuses_looks_up_missing_branches_among_own_prs() {
+        // A busy repo: `mine` isn't among the newest PRs, only in `--author @me`.
+        let tmp = TempDir::new().unwrap();
+        let gh = tmp.path().join("gh");
+        write_stub(
+            &gh,
+            "#!/bin/sh\necho \"$*\" >> \"$0.args\"\ncase \"$*\" in\n  *--author*) echo '[{\"number\":7,\"headRefName\":\"mine\",\"state\":\"OPEN\",\"url\":\"https://x/7\"}]' ;;\n  *) echo '[{\"number\":9,\"headRefName\":\"other\",\"state\":\"OPEN\",\"url\":\"https://x/9\"}]' ;;\nesac\n",
+        );
+        let dir = tmp.path().to_str().unwrap();
+        let m = pr_statuses_with(dir, gh.to_str().unwrap(), &["mine".into(), "other".into()]);
+        assert_eq!(m["mine"].url, "https://x/7");
+        assert_eq!(m["other"].number, 9);
+        // Every wanted branch found: no second call.
+        let calls = || std::fs::read_to_string(tmp.path().join("gh.args")).unwrap().lines().count();
+        assert_eq!(calls(), 2);
+        pr_statuses_with(dir, gh.to_str().unwrap(), &["other".into()]);
+        assert_eq!(calls(), 3);
     }
 
     #[test]
     fn pr_statuses_is_empty_when_gh_missing() {
         let tmp = TempDir::new().unwrap();
-        let m = pr_statuses_with(tmp.path().to_str().unwrap(), "/nonexistent/definitely/not/gh");
+        let m = pr_statuses_with(tmp.path().to_str().unwrap(), "/nonexistent/definitely/not/gh", &[]);
         assert!(m.is_empty(), "a missing gh yields an empty map, never a panic");
     }
 
@@ -1735,7 +1841,7 @@ pub(crate) mod tests {
         let tmp = TempDir::new().unwrap();
         let gh = tmp.path().join("gh");
         write_stub(&gh, "#!/bin/sh\nexit 1\n");
-        let m = pr_statuses_with(tmp.path().to_str().unwrap(), gh.to_str().unwrap());
+        let m = pr_statuses_with(tmp.path().to_str().unwrap(), gh.to_str().unwrap(), &[]);
         assert!(m.is_empty());
     }
 
