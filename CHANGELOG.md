@@ -11,8 +11,8 @@ All notable changes to kommand0 are documented here. The format is based on
   (the Add Workspace Branch field, a `/` name, `kmd workspace create --branch`)
   now fetches it instead of failing with "branch not found". A branch that
   doesn't resolve locally now costs a fetch (a typo shows git's "couldn't find
-  remote ref"). Not asked of origin: a name git would refuse, a repo with no
-  `origin`, and `<remote>/x` for another configured remote (fetch that remote
+  remote ref"). Not asked of origin: a name kommand0 won't put in a refspec
+  (one git refuses, or one with whitespace), a repo with no `origin`, and `<remote>/x` for another configured remote (fetch that remote
   yourself). The workspace name is checked before the fetch.
 - In a `--single-branch` clone, a refspec is added to `remote.origin.fetch`
   only once a branch (an issue's linked branch, or one you check out) has been
@@ -32,12 +32,17 @@ All notable changes to kommand0 are documented here. The format is based on
 
 ### Security
 
-- kommand0's fetches lend gh's credential helper only to a GitHub origin
-  (github.com, a GHE.com tenant, `$GH_HOST`, or a host `gh auth login` knows).
-  gh answers any other host with `GH_ENTERPRISE_TOKEN`, so a cleanup or checkout
-  fetch from, say, a GitLab HTTPS origin could send that token there.
+- kommand0's fetches lend gh's credential helper only to a GitHub origin over
+  https (github.com, a GHE.com tenant, `$GH_HOST`, a host `gh auth login` knows,
+  or, for an issue's linked branch, the host gh just answered for). gh answers
+  any other host with `GH_ENTERPRISE_TOKEN`, so a cleanup or checkout fetch
+  from, say, a GitLab HTTPS origin could send that token there.
+
+### Changed
+
 - **Bumped `serde_json` 1.0.149 to 1.0.157**, clearing RUSTSEC-2026-0649 and
-  RUSTSEC-2026-0650.
+  RUSTSEC-2026-0650 (flagged by `cargo audit`; kommand0 doesn't use
+  `RawValue`).
 
 ## [0.33.2] - 2026-11-24
 

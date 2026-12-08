@@ -3692,9 +3692,9 @@ impl App {
         };
     }
 
-    /// Why a create, or an issue lookup (which ends in one), into `repo_id`
-    /// must wait: one create at a time, none during a lookup, none into a
-    /// repo being deleted.
+    /// Why a create, or a branch fetch or issue lookup (each ends in one),
+    /// into `repo_id` must wait: one create at a time, none while a fetch or
+    /// lookup runs, none into a repo being deleted.
     fn create_refusal(&self, repo_id: &str) -> Option<&'static str> {
         // How long an issue-resolve worker counts as running. It expires so a
         // worker that never replies can't wedge the feature for the session:
@@ -4833,7 +4833,7 @@ impl App {
     /// submitted branch from origin (see `ModalState::ResolvingIssue`). The
     /// latch and the modal are set before the `tx` check, so unit tests (no
     /// `tx`) still see the routing.
-    fn start_issue_resolve(&mut self, repo: &RepoEntry, issue: String, branch: Option<String>) {
+    fn start_issue_resolve(&mut self, repo: &RepoEntry, input: String, branch: Option<String>) {
         // Esc stops us WAITING, it does not stop the worker, so without this a
         // resubmit runs a second `gh issue develop` against the same issue. If
         // the second `--list` beats the first create, BOTH create: the issue
@@ -4847,7 +4847,7 @@ impl App {
             self.reopen_add_workspace(
                 repo_id,
                 repo_name,
-                issue,
+                input,
                 branch.unwrap_or_default(),
                 reason.to_string(),
             );
@@ -4859,7 +4859,7 @@ impl App {
         self.modal = modal::ModalState::ResolvingIssue {
             repo_id: repo.id.clone(),
             repo_name: repo.name.clone(),
-            input: issue.clone(),
+            input: input.clone(),
             branch: branch.clone(),
         };
         let Some(tx) = self.issue_tx.clone() else {
@@ -4876,9 +4876,9 @@ impl App {
             };
             let mut guard = SendOnDrop { tx, payload: Some((req, Err(interrupted.to_string()))) };
             let result = match branch {
-                None => kommand0_core::issue_branch(&repo_path, &issue),
+                None => kommand0_core::issue_branch(&repo_path, &input),
                 Some(b) => {
-                    let r = modal::fetch_ref(&issue, &b).to_string();
+                    let r = modal::fetch_ref(&input, &b).to_string();
                     kommand0_core::ensure_branch_fetched(&repo_path, &r)
                         .map(|()| kommand0_core::IssueBranch { branch: r, reused: true })
                 }
@@ -4960,7 +4960,7 @@ impl App {
         self.issue_req = None;
         // Take the create context off the in-flight modal. The latch check above
         // already proved this reply is the current one, so no id is needed here.
-        let (repo_id, repo_name, issue, branch) = match std::mem::take(&mut self.modal) {
+        let (repo_id, repo_name, input, branch) = match std::mem::take(&mut self.modal) {
             modal::ModalState::ResolvingIssue { repo_id, repo_name, input, branch } => {
                 (repo_id, repo_name, input, branch)
             }
@@ -4983,8 +4983,8 @@ impl App {
         // was linked.
         if let Some(b) = branch {
             match result {
-                Ok(_) => self.create_from_submitted_branch(repo_id, issue, b),
-                Err(e) => self.reopen_add_workspace(repo_id, repo_name, issue, b, e),
+                Ok(_) => self.create_from_submitted_branch(repo_id, input, b),
+                Err(e) => self.reopen_add_workspace(repo_id, repo_name, input, b, e),
             }
             return;
         }
@@ -5003,9 +5003,9 @@ impl App {
                     format!("Created linked branch {} on origin", b.branch)
                 });
                 let from = Some(b.branch);
-                self.start_create(repo_id, issue, String::new(), None, from, notice);
+                self.start_create(repo_id, input, String::new(), None, from, notice);
             }
-            Err(e) => self.reopen_add_workspace(repo_id, repo_name, issue, String::new(), e),
+            Err(e) => self.reopen_add_workspace(repo_id, repo_name, input, String::new(), e),
         }
     }
 

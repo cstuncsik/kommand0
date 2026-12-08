@@ -1651,7 +1651,7 @@ impl AppState {
 
     /// Create a workspace whose worktree checks out an EXISTING branch (local or
     /// a remote `origin/…` ref) instead of forking a new one. The name defaults
-    /// to a path-safe form of the branch when omitted. Network-free: run
+    /// to a path-safe form of the branch when omitted. Fetches nothing: run
     /// [`ensure_branch_fetched`] first for a branch that may exist only on origin.
     pub fn create_workspace_from_branch(
         &mut self,

@@ -101,7 +101,7 @@ mod tests {
             );
         }
         // A dot or internal dash in an otherwise plain name is still fine, as
-        // are accented names that only start like HEAD.
+        // are names that merely resemble HEAD.
         assert!(state.create_workspace_with_base(Some("feat.v2"), "myapp", tmp.path()).is_ok());
         for ok in ["h\u{e9}ads", "t\u{ea}te", "ahead"] {
             assert!(state.validate_new_workspace_name(ok, "myapp").is_ok(), "{ok}");

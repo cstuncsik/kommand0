@@ -49,9 +49,10 @@ pub(crate) fn verify_ref(repo_path: &str, full_ref: &str) -> bool {
 /// must suffix the fork, or we'd mint a bare local branch shadowing a divergent
 /// `origin/<name>`).
 pub fn branch_exists_bare(repo_path: &str, name: &str) -> bool {
-    // "HEAD" is never a branch: `refs/remotes/origin/HEAD` is a symbolic pointer
-    // to the default branch, so treat it as no match rather than a false positive.
-    if name == "HEAD" {
+    // "HEAD" (in any case: `head` aliases it on a case-insensitive filesystem)
+    // is never a branch: `refs/remotes/origin/HEAD` is a symbolic pointer to
+    // the default branch, so treat it as no match rather than a false positive.
+    if crate::git::is_head_alias(name) {
         return false;
     }
     verify_ref(repo_path, &format!("refs/heads/{name}"))
@@ -483,6 +484,11 @@ fn resolve_branch_ref(repo_path: &str, branch_ref: &str) -> Result<BranchRef, St
     if let Some(refusal) = crate::git::head_alias_refusal(&local) {
         return Err(refusal);
     }
+    // git creates a local `@`, but it is rev-parse shorthand for HEAD, and
+    // cleanup refuses to delete it.
+    if local == "@" {
+        return Err(not_found());
+    }
     Ok(BranchRef::Track { local, upstream })
 }
 
@@ -533,8 +539,10 @@ fn widen_origin_fetch(repo_dir: &str, branch: &str) {
     }
     // A glob that matches `head` (`h*`, `He*`) would fetch origin's `head`
     // branch into `refs/remotes/origin/head`, which on a case-insensitive
-    // filesystem is `origin/HEAD` once no symref holds it: an exact refspec,
-    // then, at the price of a plain fetch failing once origin deletes it.
+    // filesystem is the `origin/HEAD` file: the fetch writes through the
+    // symref and moves `origin/<default>`, or plants a fake `origin/HEAD` when
+    // there is none. So an exact refspec, at the price of a plain fetch failing
+    // once origin deletes the branch.
     let lower = branch.to_ascii_lowercase();
     let spec = if "head".starts_with(&lower) { branch.to_string() } else { format!("{branch}*") };
     match Command::new("git")
@@ -1219,6 +1227,22 @@ mod tests {
         match create_worktree_from_branch(rp, "r1", "ws", base.path(), name) {
             WorktreeResult::Created { branch_name, .. } => assert_eq!(branch_name, name),
             WorktreeResult::Fallback { reason } => panic!("must check out: {reason}"),
+        }
+    }
+
+    #[test]
+    fn a_remote_at_sign_is_never_adopted() {
+        let repo = TempDir::new().unwrap();
+        init_git_repo(repo.path());
+        let rp = repo.path().to_str().unwrap();
+        Command::new("git").args(["-C", rp, "remote", "add", "origin", rp]).output().unwrap();
+        Command::new("git").args(["-C", rp, "update-ref", "refs/remotes/origin/@", "HEAD"]).output().unwrap();
+        let base = TempDir::new().unwrap();
+        for typed in ["@", "origin/@"] {
+            match create_worktree_from_branch(rp, "r1", "ws", base.path(), typed) {
+                WorktreeResult::Fallback { reason } => assert_eq!(reason, format!("branch not found: {typed}")),
+                WorktreeResult::Created { branch_name, .. } => panic!("{typed}: adopted {branch_name}"),
+            }
         }
     }
 
