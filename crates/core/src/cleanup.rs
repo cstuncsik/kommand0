@@ -1511,7 +1511,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         init_repo(tmp.path());
         let refused = refuse_branch_delete(tmp.path().to_str().unwrap(), "head", &[]);
-        assert!(!matches!(refused, Err(BranchRefusal::Malformed)));
+        assert!(matches!(refused, Ok(())));
     }
 
     #[test]

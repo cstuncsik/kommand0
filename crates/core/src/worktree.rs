@@ -52,7 +52,8 @@ pub fn branch_exists_bare(repo_path: &str, name: &str) -> bool {
         return false;
     }
     verify_ref(repo_path, &format!("refs/heads/{name}"))
-        || verify_ref(repo_path, &format!("refs/remotes/origin/{name}"))
+        || (crate::git::is_origin_fetchable(name)
+            && verify_ref(repo_path, &format!("refs/remotes/origin/{name}")))
 }
 
 /// Resolve `<base_dir>/worktrees/<repo_id>/<workspace_name>` to an absolute
@@ -393,11 +394,15 @@ enum BranchRef {
 /// `refs/heads/<r>`, `refs/remotes/<r>` (local = `r` minus its first segment),
 /// `refs/remotes/origin/<r>`. A tracking ref whose local name is `HEAD` in any
 /// case is no branch: it resolves through the `origin/HEAD` symref (see
-/// [`crate::git::is_origin_fetchable`]).
-fn resolve_branch_ref(repo_path: &str, branch_ref: &str) -> Option<BranchRef> {
+/// [`crate::git::is_origin_fetchable`]). `Err` is the user-facing reason.
+fn resolve_branch_ref(repo_path: &str, branch_ref: &str) -> Result<BranchRef, String> {
     if verify_ref(repo_path, &format!("refs/heads/{branch_ref}")) {
-        return Some(BranchRef::Local(branch_ref.to_string()));
+        return Ok(BranchRef::Local(branch_ref.to_string()));
     }
+    // A `head` typed with or without `origin/` is refused even with no alias
+    // ref around, so the message doesn't depend on the filesystem.
+    crate::git::origin_branch_name(branch_ref)?;
+    let not_found = || format!("branch not found: {branch_ref}");
     let (local, upstream) = if verify_ref(repo_path, &format!("refs/remotes/{branch_ref}")) {
         // e.g. "origin/feat/x" -> local "feat/x"
         let local = branch_ref.split_once('/').map(|(_, r)| r).unwrap_or(branch_ref);
@@ -405,14 +410,17 @@ fn resolve_branch_ref(repo_path: &str, branch_ref: &str) -> Option<BranchRef> {
     } else if verify_ref(repo_path, &format!("refs/remotes/origin/{branch_ref}")) {
         (branch_ref.to_string(), format!("origin/{branch_ref}"))
     } else {
-        return None;
+        return Err(not_found());
     };
-    crate::git::is_origin_fetchable(&local).then_some(BranchRef::Track { local, upstream })
+    if !crate::git::is_origin_fetchable(&local) {
+        return Err(crate::git::head_alias_refusal(&local).unwrap_or_else(not_found));
+    }
+    Ok(BranchRef::Track { local, upstream })
 }
 
 /// Whether `create_worktree_from_branch` can check `branch_ref` out without a fetch.
 pub(crate) fn branch_ref_exists(repo_path: &str, branch_ref: &str) -> bool {
-    resolve_branch_ref(repo_path, branch_ref).is_some()
+    resolve_branch_ref(repo_path, branch_ref).is_ok()
 }
 
 /// Whether a configured `remote.origin.fetch` refspec already maps
@@ -498,10 +506,10 @@ pub fn create_worktree_from_branch(
     // Resolve the ref: an existing local branch is checked out directly; a remote
     // ref gets a new local tracking branch (named after the remote's short name).
     let (args, branch_name): (Vec<String>, String) = match resolve_branch_ref(repo_path, branch_ref) {
-        Some(BranchRef::Local(b)) => {
+        Ok(BranchRef::Local(b)) => {
             (vec!["worktree".into(), "add".into(), worktree_path.clone(), b.clone()], b)
         }
-        Some(BranchRef::Track { local, upstream }) => {
+        Ok(BranchRef::Track { local, upstream }) => {
             // A leftover `refs/heads/<local>` makes the add fail "already
             // exists", so leave the config alone on a doomed create.
             if upstream == format!("origin/{local}")
@@ -513,9 +521,7 @@ pub fn create_worktree_from_branch(
                   local.clone(), worktree_path.clone(), upstream],
              local)
         }
-        None => {
-            return WorktreeResult::Fallback { reason: format!("branch not found: {branch_ref}") };
-        }
+        Err(reason) => return WorktreeResult::Fallback { reason },
     };
 
     let output = Command::new("git").args(["-C", repo_path]).args(&args).output();
@@ -928,6 +934,21 @@ mod tests {
     }
 
     #[test]
+    fn branch_exists_bare_false_for_a_head_alias_on_origin() {
+        // The checkout offer must not propose what the resolver refuses.
+        let repo = TempDir::new().unwrap();
+        init_git_repo(repo.path());
+        let rp = repo.path().to_str().unwrap();
+        Command::new("git").args(["-C", rp, "update-ref", "refs/remotes/origin/main", "HEAD"]).output().unwrap();
+        Command::new("git")
+            .args(["-C", rp, "symbolic-ref", "refs/remotes/origin/head", "refs/remotes/origin/main"])
+            .output()
+            .unwrap();
+        assert!(verify_ref(rp, "refs/remotes/origin/head"), "the alias is set up");
+        assert!(!branch_exists_bare(rp, "head"));
+    }
+
+    #[test]
     fn branch_exists_bare_ignores_a_tag() {
         // A tag named `<name>` is not a branch; show-ref --verify refs/heads/<name>
         // and refs/remotes/origin/<name> both miss it.
@@ -1025,6 +1046,7 @@ mod tests {
         let repo = single_branch_remote();
         let rp = repo.path().to_str().unwrap();
         widen_origin_fetch(rp, "HEAD");
+        widen_origin_fetch(rp, "head");
         assert_eq!(fetch_specs(repo.path()), ["+refs/heads/main:refs/remotes/origin/main"]);
     }
 

@@ -948,7 +948,9 @@ pub(crate) fn fetch_origin_branch(
     gh_bin: &str,
 ) -> Result<(), String> {
     if !is_origin_fetchable(branch) {
-        return Err(format!("couldn't fetch {branch} from origin: not a fetchable branch name"));
+        return Err(head_alias_refusal(branch).unwrap_or_else(|| {
+            format!("couldn't fetch {branch} from origin: not a fetchable branch name")
+        }));
     }
     let refspec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
     let helper = format!("credential.helper=!{} auth git-credential", shell_quote(gh_bin));
@@ -1000,18 +1002,31 @@ pub(crate) fn fetch_origin_branch(
 /// that isn't `HEAD` in any case. On a case-insensitive filesystem (APFS)
 /// `refs/remotes/origin/head` IS the `origin/HEAD` symref file, so fetching
 /// `head` writes through it and moves `origin/<default>`, and resolving `head`
-/// reads origin's default branch. Used by [`fetch_origin_branch`],
-/// [`origin_branch_name`] and the worktree resolver and widening. Cleanup keeps
-/// git's own rule ([`is_valid_branch_name`]), so a local `head` still deletes.
+/// reads origin's default branch. Refused on every filesystem, so a repo
+/// behaves the same wherever it is cloned. Used by [`fetch_origin_branch`],
+/// [`origin_branch_name`] and the worktree resolver, widening and
+/// `branch_exists_bare`. Cleanup keeps git's own rule
+/// ([`is_valid_branch_name`]), so a local `head` still deletes.
 pub(crate) fn is_origin_fetchable(branch: &str) -> bool {
     is_valid_branch_name(branch) && !branch.eq_ignore_ascii_case("HEAD")
 }
 
-/// The origin branch a typed ref names: `x` for `x` or `origin/x`, `None` when
-/// that can't be fetched from origin ([`is_origin_fetchable`]).
-pub fn origin_branch_name(branch: &str) -> Option<&str> {
+/// The refusal for a `HEAD` alias ([`is_origin_fetchable`]), `None` for any
+/// other name: "branch not found" would be a lie, the ref is there.
+pub(crate) fn head_alias_refusal(name: &str) -> Option<String> {
+    name.eq_ignore_ascii_case("HEAD")
+        .then(|| format!("refusing branch {name}: on origin it aliases origin/HEAD"))
+}
+
+/// The origin branch a typed ref names: `x` for `x` or `origin/x`. `Err` with
+/// the user-facing reason when that can't be fetched from origin
+/// ([`is_origin_fetchable`]).
+pub fn origin_branch_name(branch: &str) -> Result<&str, String> {
     let name = branch.strip_prefix("origin/").unwrap_or(branch);
-    is_origin_fetchable(name).then_some(name)
+    if is_origin_fetchable(name) {
+        return Ok(name);
+    }
+    Err(head_alias_refusal(name).unwrap_or_else(|| format!("branch not found: {branch}")))
 }
 
 /// Whether [`ensure_branch_fetched`] would go to the network for `branch`: a
@@ -1021,7 +1036,7 @@ pub fn origin_branch_name(branch: &str) -> Option<&str> {
 pub fn needs_fetch(repo_dir: &str, branch: &str) -> bool {
     crate::worktree::is_git_repo(repo_dir)
         && !crate::worktree::branch_ref_exists(repo_dir, branch)
-        && origin_branch_name(branch).is_some()
+        && origin_branch_name(branch).is_ok()
 }
 
 /// Make `branch` (as typed: `x` or `origin/x`) resolvable by
@@ -1034,11 +1049,8 @@ pub fn ensure_branch_fetched(repo_dir: &str, branch: &str) -> Result<(), String>
     if !crate::worktree::is_git_repo(repo_dir) {
         return Err(format!("{repo_dir} is not a git repository"));
     }
-    // Before the local lookup: a `head` alias "resolves" through the
-    // `origin/HEAD` symref.
-    let Some(name) = origin_branch_name(branch) else {
-        return Err(format!("branch not found: {branch}"));
-    };
+    // Name rules first, so the answer doesn't depend on which refs exist.
+    let name = origin_branch_name(branch)?;
     if crate::worktree::branch_ref_exists(repo_dir, branch) {
         return Ok(());
     }
@@ -2415,22 +2427,29 @@ pub(crate) mod tests {
 
     #[test]
     fn a_head_alias_never_resolves_to_a_tracking_branch() {
-        // `origin/HEAD` (and on macOS `head`) resolves through the symref, and
-        // would silently check out origin's default branch as a new `HEAD`.
+        // Each resolves through the `origin/HEAD` symref (`head` does on macOS
+        // by itself; the alias makes it so everywhere) and would silently check
+        // out origin's default branch. The refusal names the alias, not "branch
+        // not found": the ref is there.
         let tmp = TempDir::new().unwrap();
         let (_origin, clone) = issue_fixture(tmp.path());
-        match crate::worktree::create_worktree_from_branch(
-            clone.to_str().unwrap(),
-            "repo",
-            "ws",
-            &tmp.path().join("state"),
-            "origin/HEAD",
-        ) {
-            crate::worktree::WorktreeResult::Fallback { reason } => {
-                assert_eq!(reason, "branch not found: origin/HEAD")
-            }
-            crate::worktree::WorktreeResult::Created { branch_name, .. } => {
-                panic!("checked out {branch_name}")
+        git(&clone, &["symbolic-ref", "refs/remotes/origin/head", "refs/remotes/origin/main"]);
+        let rows = [("origin/HEAD", "HEAD"), ("head", "head"), ("origin/head", "head")];
+        for (i, (typed, name)) in rows.into_iter().enumerate() {
+            match crate::worktree::create_worktree_from_branch(
+                clone.to_str().unwrap(),
+                "repo",
+                &format!("ws{i}"),
+                &tmp.path().join("state"),
+                typed,
+            ) {
+                crate::worktree::WorktreeResult::Fallback { reason } => assert_eq!(
+                    reason,
+                    format!("refusing branch {name}: on origin it aliases origin/HEAD")
+                ),
+                crate::worktree::WorktreeResult::Created { branch_name, .. } => {
+                    panic!("{typed}: checked out {branch_name}")
+                }
             }
         }
     }
@@ -2466,14 +2485,19 @@ pub(crate) mod tests {
         // true on any filesystem.
         let tmp = TempDir::new().unwrap();
         let (origin, clone) = issue_fixture(tmp.path());
-        git(&origin, &["branch", "head", "HEAD"]);
+        // Its own commit, so a write through the alias would show.
+        git(&origin, &["checkout", "-q", "-b", "head"]);
+        std::fs::write(origin.join("h.txt"), "h").unwrap();
+        git(&origin, &["add", "."]);
+        git(&origin, &["commit", "-m", "head"]);
+        git(&origin, &["checkout", "-q", "main"]);
         git(&clone, &["symbolic-ref", "refs/remotes/origin/head", "refs/remotes/origin/main"]);
         let main = rev_parse(&clone, "refs/remotes/origin/main");
         let dir = clone.to_str().unwrap();
-        let err = ensure_branch_fetched(dir, "head").unwrap_err();
-        assert_eq!(err, "branch not found: head");
+        let refusal = "refusing branch head: on origin it aliases origin/HEAD";
+        assert_eq!(ensure_branch_fetched(dir, "head").unwrap_err(), refusal);
         // The issue path's fetch refuses it too, before running git.
-        assert!(fetch_origin_branch(dir, "head", "gh").is_err());
+        assert_eq!(fetch_origin_branch(dir, "head", "gh").unwrap_err(), refusal);
         assert_eq!(rev_parse(&clone, "refs/remotes/origin/main"), main);
     }
 
