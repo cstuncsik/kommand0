@@ -1,0 +1,39 @@
+crates/core/src/worktree.rs
+  s_9fd4f18a144181::t_804ea453d93c6b 487-491,1233-1245,1247
+  s_9fd4f18a144181::t_c6c176712f4ed9 55
+  s_9fd4f18a144181::t_1294e4fbb14ca7 542-545
+  s_9fd4f18a144181::t_e2bf9e84603af0 52-54,1246,1248
+crates/core/src/lib.rs
+  s_9fd4f18a144181::t_1294e4fbb14ca7 1654
+CHANGELOG.md
+  s_9fd4f18a144181::t_1294e4fbb14ca7 14-15,35-42,44-45
+crates/core/src/cleanup.rs
+  s_9fd4f18a144181::t_f6b54b91569c91 177
+crates/core/src/git.rs
+  s_9fd4f18a144181::t_1294e4fbb14ca7 906,1112-1113,1131-1133,1153-1157,1219,2782-2783,2846-2847
+  s_9fd4f18a144181::t_f6b54b91569c91 980-981,986,988,1014-1016,1021,1035,1171,1178-1180,1195,1408,1464,2690,2694-2696,2850,3155
+  s_9fd4f18a144181::t_240e64d84ce4b4 2722-2725
+  s_9fd4f18a144181::t_7652a768f83a01 850-856,1182-1193,2697-2721,2727
+  s_9fd4f18a144181::t_c6c176712f4ed9 887-894,898,900,982-985,987,1036-1037,1070-1077,1145-1148,1175-1177,2680-2689,2691-2693,2726
+  s_9fd4f18a144181::t_45d6e63629f7e5 1094,2728
+crates/core/src/workspace.rs
+  s_9fd4f18a144181::t_1294e4fbb14ca7 104
+apps/tui/src/main.rs
+  s_9fd4f18a144181::t_7d5f3f915181d6 3695-3697,4836,4850,4862,4879,4881,4963,4986-4987,5006,5008
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "3321f9275ce0fee155b0aa3f7c030f7ab942e387",
+  "prompts": {},
+  "sessions": {
+    "s_9fd4f18a144181": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "46790899-37d3-4dbf-b312-ebaaccf8090a",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Csaba Tuncsik <csaba.tuncsik@gmail.com>"
+    }
+  }
+}
