@@ -850,6 +850,11 @@ fn origin_slug(repo_dir: &str) -> Option<(String, String)> {
     // Drop userinfo, which lives in the authority only: an `@` in the path
     // (`https://evil.example/x@github.com/o/r`) must not move the host.
     let authority_end = rest.find(if scheme.is_some() { '/' } else { ':' }).unwrap_or(rest.len());
+    // git and curl end the authority at `?` and `#` too, so
+    // `https://evil.example?@github.com/o/r` connects to evil.example.
+    if scheme.is_some() && rest[..authority_end].contains(['?', '#']) {
+        return None;
+    }
     let rest = match rest[..authority_end].rfind('@') {
         Some(at) => &rest[at + 1..],
         None => rest,
@@ -1075,7 +1080,9 @@ pub(crate) fn fetch_origin_branch(
                 .find(|l| l.starts_with("fatal:") || l.starts_with("error:"));
             let detail = cause.map(str::to_string).unwrap_or_else(|| last_line(&o.stderr));
             // Say why gh's login didn't help, when it was held back.
-            let hint = if helper.is_none() && detail.contains("could not read Username") {
+            let held_back = helper.is_none()
+                && origin_slug(repo_dir).is_some_and(|(host, _)| is_plain_host(&host));
+            let hint = if held_back && detail.contains("could not read Username") {
                 " (gh's credentials are lent only to a host gh is set up for: `GH_HOST` or \
                  `gh auth login --hostname`)"
             } else {
@@ -1186,22 +1193,25 @@ pub fn ensure_branch_fetched(repo_dir: &str, branch: &str) -> Result<(), String>
 /// already answered for, which counts only if origin still points there.
 fn gh_credential_helper(repo_dir: &str, gh_bin: &str, gh_proven_host: Option<&str>) -> Option<String> {
     let (host, _) = origin_slug(repo_dir)?;
-    // The host lands in a `-c` KEY, and git splits `-c` at the first `=`: a
-    // crafted origin host (`…:443.helper=!sh<x;`) would otherwise inject a
-    // helper command. Only a plain `name[:port]` gets through.
-    let (name, port) = host.split_once(':').unwrap_or((&host, "0"));
-    let plain = !name.is_empty()
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-        && !port.is_empty()
-        && port.len() <= 5
-        && port.bytes().all(|b| b.is_ascii_digit());
-    if !plain {
+    if !is_plain_host(&host) {
         return None;
     }
     let gh_host = std::env::var("GH_HOST").ok();
     (gh_proven_host == Some(host.as_str()) || gh_serves(&host, gh_host.as_deref(), &gh_hosts())).then(|| {
         format!("credential.https://{host}.helper=!{} auth git-credential", shell_quote(gh_bin))
     })
+}
+
+/// Whether `host` is a plain `name[:port]`. It lands in a `-c` KEY, and git
+/// splits `-c` at the first `=`: a crafted origin host (`…:443.helper=!sh<x;`)
+/// would otherwise inject a helper command.
+fn is_plain_host(host: &str) -> bool {
+    let (name, port) = host.split_once(':').unwrap_or((host, "0"));
+    !name.is_empty()
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        && !port.is_empty()
+        && port.len() <= 5
+        && port.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Whether gh holds credentials meant for `host` (lowercase, maybe with a
@@ -2727,6 +2737,12 @@ pub(crate) mod tests {
             // An `@` in the path doesn't make github.com the host.
             ("https://evil.example/x@github.com/o/r", None),
             ("https://github.com:44x/o/r", None),
+            // Parses to host `github.com:443.helper=!sh<x;`, whose name passes
+            // gh_serves: only the plain-host check stops it.
+            ("https://github.com:443.helper=!sh<x;/o/r", None),
+            // git connects to evil.example for these.
+            ("https://evil.example?@github.com/o/r", None),
+            ("https://evil.example#@github.com/o/r", None),
             // Passes gh_serves (a GHE.com tenant), so only the name check stops it.
             ("https://x=y.ghe.com/o/r", None),
             // A password with an unencoded `/` must not leak into the slug.
