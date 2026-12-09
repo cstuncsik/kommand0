@@ -22,7 +22,7 @@ pub enum WorktreeResult {
 }
 
 /// Check if a path is a git repository.
-fn is_git_repo(repo_path: &str) -> bool {
+pub(crate) fn is_git_repo(repo_path: &str) -> bool {
     Path::new(repo_path).join(".git").exists()
 }
 
@@ -49,9 +49,10 @@ pub(crate) fn verify_ref(repo_path: &str, full_ref: &str) -> bool {
 /// must suffix the fork, or we'd mint a bare local branch shadowing a divergent
 /// `origin/<name>`).
 pub fn branch_exists_bare(repo_path: &str, name: &str) -> bool {
-    // "HEAD" is never a branch: `refs/remotes/origin/HEAD` is a symbolic pointer
-    // to the default branch, so treat it as no match rather than a false positive.
-    if name == "HEAD" {
+    // "HEAD" (in any case: `head` aliases it on a case-insensitive filesystem)
+    // is never a branch: `refs/remotes/origin/HEAD` is a symbolic pointer to
+    // the default branch, so treat it as no match rather than a false positive.
+    if crate::git::is_head_alias(name) {
         return false;
     }
     verify_ref(repo_path, &format!("refs/heads/{name}"))
@@ -202,6 +203,7 @@ fn git_no_prompt(repo_path: &str) -> Command {
     git.args(["-C", repo_path])
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_ASKPASS", "")
+        .env("GCM_INTERACTIVE", "never")
         .env("GIT_SSH_COMMAND", crate::git::batch_ssh_command(repo_path))
         .envs(crate::git::http_stall(repo_path));
     git
@@ -443,6 +445,121 @@ fn copy_recursive(src: &Path, dest: &Path) -> std::io::Result<()> {
     }
 }
 
+/// How `create_worktree_from_branch` checks a branch ref out.
+enum BranchRef {
+    /// An existing local branch, checked out as-is.
+    Local(String),
+    /// A remote-tracking ref: a new local branch `local` tracking `upstream`.
+    Track { local: String, upstream: String },
+}
+
+/// Resolve `branch_ref` from local refs alone (no network), in order:
+/// `refs/heads/<r>`, `refs/remotes/<r>` (local = `r` minus its first segment),
+/// `refs/remotes/origin/<r>`. A tracking ref whose local name is `HEAD` in any
+/// case is no branch: it resolves through the remote's HEAD symref (see
+/// [`crate::git::is_head_alias`]). Only that rule applies here: a ref git
+/// already holds checks out under git's own naming rules, and the stricter
+/// fetch rules ([`crate::git::is_origin_fetchable`]) are for names that
+/// reach a refspec. `Err` is the user-facing reason.
+fn resolve_branch_ref(repo_path: &str, branch_ref: &str) -> Result<BranchRef, String> {
+    let not_found = || format!("branch not found: {branch_ref}");
+    // git creates a branch `@`, but it is rev-parse shorthand for HEAD and
+    // cleanup refuses to delete it, so it is never checked out, local or not.
+    let bare = branch_ref.strip_prefix("origin/").unwrap_or(branch_ref);
+    if bare == "@" {
+        return Err(not_found());
+    }
+    if verify_ref(repo_path, &format!("refs/heads/{branch_ref}")) {
+        return Ok(BranchRef::Local(branch_ref.to_string()));
+    }
+    // A `head` typed with or without `origin/` is refused even with no alias
+    // ref around, so the message doesn't depend on the filesystem.
+    if let Some(refusal) = crate::git::head_alias_refusal(bare) {
+        return Err(refusal);
+    }
+    let (local, upstream) = if verify_ref(repo_path, &format!("refs/remotes/{branch_ref}")) {
+        // e.g. "origin/feat/x" -> local "feat/x"
+        let local = branch_ref.split_once('/').map(|(_, r)| r).unwrap_or(branch_ref);
+        (local.to_string(), branch_ref.to_string())
+    } else if verify_ref(repo_path, &format!("refs/remotes/origin/{branch_ref}")) {
+        (branch_ref.to_string(), format!("origin/{branch_ref}"))
+    } else {
+        return Err(not_found());
+    };
+    if let Some(refusal) = crate::git::head_alias_refusal(&local) {
+        return Err(refusal);
+    }
+    if local == "@" {
+        return Err(not_found());
+    }
+    Ok(BranchRef::Track { local, upstream })
+}
+
+/// Whether `create_worktree_from_branch` can check `branch_ref` out without a fetch.
+pub(crate) fn branch_ref_exists(repo_path: &str, branch_ref: &str) -> bool {
+    resolve_branch_ref(repo_path, branch_ref).is_ok()
+}
+
+/// Whether a configured `remote.origin.fetch` refspec already maps
+/// `refs/heads/<branch>` into the local ref space. False for a `--single-branch`
+/// clone asked about any other branch.
+fn origin_fetches(repo_dir: &str, branch: &str) -> bool {
+    let Ok(out) = Command::new("git")
+        .args(["-C", repo_dir, "config", "--get-all", "remote.origin.fetch"])
+        .env_remove("GIT_CONFIG")
+        .output()
+    else {
+        return false;
+    };
+    let want = format!("refs/heads/{branch}");
+    String::from_utf8_lossy(&out.stdout).lines().any(|spec| {
+        let src = spec.trim().trim_start_matches('+').split(':').next().unwrap_or_default();
+        match src.split_once('*') {
+            // The length term stops `pre` and `post` overlapping in `want`:
+            // without it `+refs/heads/a*a:…` claims to cover `refs/heads/a`,
+            // and the widening that the branch actually needs is skipped.
+            Some((pre, post)) => {
+                want.len() >= pre.len() + post.len()
+                    && want.starts_with(pre)
+                    && want.ends_with(post)
+            }
+            None => src == want,
+        }
+    })
+}
+
+/// A `--single-branch` clone maps only its own branch, and `worktree add
+/// --track` then dies with "not a branch" on any other tracking ref. Add
+/// `<branch>*` to origin's refspecs unless one already covers it. A glob, so it
+/// also fetches every origin branch starting with `<branch>` from then on: the
+/// price of a plain `git fetch` that never breaks once origin deletes the
+/// branch. Only called once the tracking ref exists, so a typo never gets here.
+/// Best-effort: a failure is logged and the checkout's own error is the one
+/// worth showing.
+fn widen_origin_fetch(repo_dir: &str, branch: &str) {
+    if !crate::git::is_origin_fetchable(branch) || origin_fetches(repo_dir, branch) {
+        return;
+    }
+    // A glob that matches `head` (`h*`, `He*`) would fetch origin's `head`
+    // branch into `refs/remotes/origin/head`, which on a case-insensitive
+    // filesystem is the `origin/HEAD` file: the fetch writes through the
+    // symref and moves `origin/<default>`, or plants a fake `origin/HEAD` when
+    // there is none. So an exact refspec, at the price of a plain fetch failing
+    // once origin deletes the branch.
+    let lower = branch.to_ascii_lowercase();
+    let spec = if "head".starts_with(&lower) { branch.to_string() } else { format!("{branch}*") };
+    match Command::new("git")
+        .args(["-C", repo_dir, "remote", "set-branches", "--add", "origin", &spec])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+    {
+        Ok(st) if st.success() => {}
+        Ok(st) => tracing::warn!(branch, "couldn't widen remote.origin.fetch ({st})"),
+        Err(e) => tracing::warn!(branch, "couldn't widen remote.origin.fetch ({e})"),
+    }
+}
+
 /// Create a worktree (at `<base_dir>/worktrees/<repo_id>/<workspace_name>`)
 /// that checks out an EXISTING branch instead of forking a
 /// new one. `branch_ref` may be a local branch (`feat/x`), a
@@ -450,6 +567,9 @@ fn copy_recursive(src: &Path, dest: &Path) -> std::io::Result<()> {
 /// `origin/`. For a remote-only ref a local tracking branch is created; for a
 /// local branch it's checked out directly (git refuses if it's already checked
 /// out in another worktree — surfaced as a `Fallback`).
+///
+/// Local refs only: callers run [`crate::git::ensure_branch_fetched`] first for
+/// a branch that may exist only on origin.
 pub fn create_worktree_from_branch(
     repo_path: &str,
     repo_id: &str,
@@ -469,23 +589,24 @@ pub fn create_worktree_from_branch(
 
     // Resolve the ref: an existing local branch is checked out directly; a remote
     // ref gets a new local tracking branch (named after the remote's short name).
-    let (args, branch_name): (Vec<String>, String) =
-        if verify_ref(repo_path, &format!("refs/heads/{branch_ref}")) {
-            (vec!["worktree".into(), "add".into(), worktree_path.clone(), branch_ref.into()],
-             branch_ref.into())
-        } else if verify_ref(repo_path, &format!("refs/remotes/{branch_ref}")) {
-            // e.g. "origin/feat/x" -> local "feat/x"
-            let local = branch_ref.split_once('/').map(|(_, r)| r).unwrap_or(branch_ref).to_string();
+    let (args, branch_name): (Vec<String>, String) = match resolve_branch_ref(repo_path, branch_ref) {
+        Ok(BranchRef::Local(b)) => {
+            (vec!["worktree".into(), "add".into(), worktree_path.clone(), b.clone()], b)
+        }
+        Ok(BranchRef::Track { local, upstream }) => {
+            // A leftover `refs/heads/<local>` makes the add fail "already
+            // exists", so leave the config alone on a doomed create.
+            if upstream == format!("origin/{local}")
+                && !verify_ref(repo_path, &format!("refs/heads/{local}"))
+            {
+                widen_origin_fetch(repo_path, &local);
+            }
             (vec!["worktree".into(), "add".into(), "--track".into(), "-b".into(),
-                  local.clone(), worktree_path.clone(), branch_ref.into()],
+                  local.clone(), worktree_path.clone(), upstream],
              local)
-        } else if verify_ref(repo_path, &format!("refs/remotes/origin/{branch_ref}")) {
-            (vec!["worktree".into(), "add".into(), "--track".into(), "-b".into(),
-                  branch_ref.into(), worktree_path.clone(), format!("origin/{branch_ref}")],
-             branch_ref.into())
-        } else {
-            return WorktreeResult::Fallback { reason: format!("branch not found: {branch_ref}") };
-        };
+        }
+        Err(reason) => return WorktreeResult::Fallback { reason },
+    };
 
     let output = git_no_prompt(repo_path).args(&args).output();
     finish_worktree_add(repo_path, output, worktree_path, branch_name)
@@ -566,6 +687,7 @@ pub(crate) fn prune_worktrees(repo_path: &str) -> std::result::Result<(), String
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git::tests::fetch_specs;
     use std::process::Command;
     use tempfile::TempDir;
 
@@ -1019,6 +1141,187 @@ mod tests {
         }
     }
 
+    /// A repo whose origin fetches only `main`, as a `--single-branch` clone does.
+    fn single_branch_remote() -> TempDir {
+        let repo = TempDir::new().unwrap();
+        init_git_repo(repo.path());
+        let rp = repo.path().to_str().unwrap();
+        Command::new("git").args(["-C", rp, "remote", "add", "-t", "main", "origin", rp]).output().unwrap();
+        repo
+    }
+
+    #[test]
+    fn widening_adds_one_glob_per_branch() {
+        let repo = single_branch_remote();
+        let rp = repo.path().to_str().unwrap();
+        widen_origin_fetch(rp, "feat");
+        widen_origin_fetch(rp, "feat");
+        // Already covered by the `feat*` glob.
+        widen_origin_fetch(rp, "feature");
+        assert_eq!(
+            fetch_specs(repo.path()),
+            ["+refs/heads/main:refs/remotes/origin/main", "+refs/heads/feat*:refs/remotes/origin/feat*"]
+        );
+    }
+
+    #[test]
+    fn widening_never_adds_a_head_refspec() {
+        let repo = single_branch_remote();
+        let rp = repo.path().to_str().unwrap();
+        widen_origin_fetch(rp, "HEAD");
+        widen_origin_fetch(rp, "head");
+        assert_eq!(fetch_specs(repo.path()), ["+refs/heads/main:refs/remotes/origin/main"]);
+        // A glob that would match `head` gets an exact refspec instead.
+        widen_origin_fetch(rp, "h");
+        widen_origin_fetch(rp, "He");
+        widen_origin_fetch(rp, "headx");
+        assert_eq!(
+            fetch_specs(repo.path()),
+            [
+                "+refs/heads/main:refs/remotes/origin/main",
+                "+refs/heads/h:refs/remotes/origin/h",
+                "+refs/heads/He:refs/remotes/origin/He",
+                "+refs/heads/headx*:refs/remotes/origin/headx*",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_existing_refspec_is_never_widened_again() {
+        // An exact refspec an earlier release wrote, and a glob whose prefix
+        // and suffix would overlap in the branch name (`a*a` doesn't cover `a`).
+        let repo = single_branch_remote();
+        let rp = repo.path().to_str().unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git").args(["-C", rp]).args(args).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["config", "--add", "remote.origin.fetch", "+refs/heads/old:refs/remotes/origin/old"]);
+        git(&["config", "--add", "remote.origin.fetch", "+refs/heads/a*a:refs/remotes/origin/a*a"]);
+        assert!(origin_fetches(rp, "old"));
+        assert!(origin_fetches(rp, "abca"));
+        assert!(!origin_fetches(rp, "a"), "the overlap must not count as covered");
+        let before = fetch_specs(repo.path());
+        git(&["update-ref", "refs/remotes/origin/old", "HEAD"]);
+        let base = TempDir::new().unwrap();
+        match create_worktree_from_branch(rp, "r1", "ws", base.path(), "old") {
+            WorktreeResult::Created { branch_name, .. } => assert_eq!(branch_name, "old"),
+            WorktreeResult::Fallback { reason } => panic!("old must check out: {reason}"),
+        }
+        assert_eq!(fetch_specs(repo.path()), before, "no glob on top of the exact refspec");
+    }
+
+    #[test]
+    fn a_fetched_branch_checks_out_under_gits_own_name_rules() {
+        // A name git accepts but kommand0 would never fetch (a no-break
+        // space): once git holds the tracking ref, it checks out as before.
+        let repo = TempDir::new().unwrap();
+        init_git_repo(repo.path());
+        let rp = repo.path().to_str().unwrap();
+        let name = "fix\u{a0}typo";
+        Command::new("git").args(["-C", rp, "remote", "add", "origin", rp]).output().unwrap();
+        let out = Command::new("git")
+            .args(["-C", rp, "update-ref", &format!("refs/remotes/origin/{name}"), "HEAD"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(branch_ref_exists(rp, name));
+        let base = TempDir::new().unwrap();
+        match create_worktree_from_branch(rp, "r1", "ws", base.path(), name) {
+            WorktreeResult::Created { branch_name, .. } => assert_eq!(branch_name, name),
+            WorktreeResult::Fallback { reason } => panic!("must check out: {reason}"),
+        }
+    }
+
+    #[test]
+    fn a_typed_head_is_refused_with_no_alias_ref_around() {
+        // No remote at all, so only the typed-name rule can answer: the same
+        // refusal on every filesystem.
+        let repo = TempDir::new().unwrap();
+        init_git_repo(repo.path());
+        let rp = repo.path().to_str().unwrap();
+        let base = TempDir::new().unwrap();
+        for typed in ["head", "origin/Head"] {
+            let name = typed.strip_prefix("origin/").unwrap_or(typed);
+            match create_worktree_from_branch(rp, "r1", "ws", base.path(), typed) {
+                WorktreeResult::Fallback { reason } => {
+                    assert_eq!(Some(reason), crate::git::head_alias_refusal(name), "{typed}")
+                }
+                WorktreeResult::Created { branch_name, .. } => panic!("{typed}: adopted {branch_name}"),
+            }
+        }
+    }
+
+    #[test]
+    fn an_at_sign_branch_is_never_checked_out() {
+        let repo = TempDir::new().unwrap();
+        init_git_repo(repo.path());
+        let rp = repo.path().to_str().unwrap();
+        Command::new("git").args(["-C", rp, "remote", "add", "origin", rp]).output().unwrap();
+        Command::new("git").args(["-C", rp, "update-ref", "refs/remotes/origin/@", "HEAD"]).output().unwrap();
+        Command::new("git").args(["-C", rp, "update-ref", "refs/remotes/upstream/@", "HEAD"]).output().unwrap();
+        let base = TempDir::new().unwrap();
+        for typed in ["@", "origin/@", "upstream/@"] {
+            match create_worktree_from_branch(rp, "r1", "ws", base.path(), typed) {
+                WorktreeResult::Fallback { reason } => assert_eq!(reason, format!("branch not found: {typed}")),
+                WorktreeResult::Created { branch_name, .. } => panic!("{typed}: adopted {branch_name}"),
+            }
+        }
+        // A local `@` (git creates one) is refused too: cleanup can't delete it.
+        Command::new("git").args(["-C", rp, "update-ref", "refs/heads/@", "HEAD"]).output().unwrap();
+        match create_worktree_from_branch(rp, "r1", "ws", base.path(), "@") {
+            WorktreeResult::Fallback { reason } => assert_eq!(reason, "branch not found: @"),
+            WorktreeResult::Created { .. } => panic!("checked out a local @"),
+        }
+    }
+
+    #[test]
+    fn a_local_branch_named_head_still_checks_out() {
+        // The HEAD-alias refusal is for remote-tracking refs only.
+        let repo = TempDir::new().unwrap();
+        init_git_repo(repo.path());
+        let rp = repo.path().to_str().unwrap();
+        let out = Command::new("git").args(["-C", rp, "branch", "head"]).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(!crate::git::needs_fetch(rp, "head"));
+        let base = TempDir::new().unwrap();
+        match create_worktree_from_branch(rp, "r1", "ws", base.path(), "head") {
+            WorktreeResult::Created { branch_name, .. } => assert_eq!(branch_name, "head"),
+            WorktreeResult::Fallback { reason } => panic!("a local head must check out: {reason}"),
+        }
+    }
+
+    #[test]
+    fn a_checkout_widens_only_for_origin() {
+        let repo = single_branch_remote();
+        let rp = repo.path().to_str().unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git").args(["-C", rp]).args(args).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        let before = fetch_specs(repo.path());
+        let base = TempDir::new().unwrap();
+
+        // A local `x` already exists, so the checkout fails: no config write
+        // for a doomed create.
+        git(&["update-ref", "refs/remotes/origin/x", "HEAD"]);
+        git(&["branch", "x"]);
+        match create_worktree_from_branch(rp, "r1", "ws1", base.path(), "origin/x") {
+            WorktreeResult::Fallback { reason } => assert!(reason.contains("already exists"), "{reason}"),
+            WorktreeResult::Created { .. } => panic!("a local x must block the checkout"),
+        }
+        assert_eq!(fetch_specs(repo.path()), before);
+
+        // Another remote's branch is no business of origin's refspecs.
+        git(&["remote", "add", "upstream", rp]);
+        git(&["update-ref", "refs/remotes/upstream/y", "HEAD"]);
+        match create_worktree_from_branch(rp, "r1", "ws2", base.path(), "upstream/y") {
+            WorktreeResult::Created { branch_name, .. } => assert_eq!(branch_name, "y"),
+            WorktreeResult::Fallback { reason } => panic!("upstream/y must check out: {reason}"),
+        }
+        assert_eq!(fetch_specs(repo.path()), before);
+    }
+
     #[test]
     fn worktree_add_runs_git_non_interactively() {
         // A checkout that reaches the network (a hook, an LFS smudge) must not
@@ -1030,9 +1333,9 @@ mod tests {
         let hooks = repo.path().join("hooks");
         let log = repo.path().join("env.log");
         let hook = format!(
-            "#!/bin/sh\nprintf '%s|%s|%s|%s\\n' \"${{GIT_TERMINAL_PROMPT-UNSET}}\" \
+            "#!/bin/sh\nprintf '%s|%s|%s|%s|%s\\n' \"${{GIT_TERMINAL_PROMPT-UNSET}}\" \
              \"${{GIT_ASKPASS-UNSET}}\" \"${{GIT_SSH_COMMAND-UNSET}}\" \
-             \"${{GIT_HTTP_LOW_SPEED_TIME-UNSET}}\" >> {}\n",
+             \"${{GIT_HTTP_LOW_SPEED_TIME-UNSET}}\" \"${{GCM_INTERACTIVE-UNSET}}\" >> {}\n",
             crate::git::shell_quote(log.to_str().unwrap())
         );
         write_file(&hooks, "post-checkout", &hook);
@@ -1060,6 +1363,9 @@ mod tests {
             assert!(line.starts_with("0||"), "no terminal prompt and no askpass helper: {line}");
             let fields: Vec<&str> = line.split('|').collect();
             assert!(fields[2].contains("BatchMode=yes"), "ssh can't prompt: {line}");
+            // (Proves the set only when the developer's shell doesn't export
+            // GCM_INTERACTIVE=never itself; CI's doesn't.)
+            assert_eq!(fields[4], "never", "nor Git Credential Manager: {line}");
             if !user_time {
                 assert_ne!(fields[3], "UNSET", "a stalled https transfer gives up: {line}");
             }

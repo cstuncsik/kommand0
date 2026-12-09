@@ -624,6 +624,17 @@ fn main() -> anyhow::Result<()> {
                         anyhow::bail!("--branch and --no-worktree can't be combined")
                     }
                     (Some(b), false) => {
+                        // A branch only origin has yet (never fetched) is fetched
+                        // first; a local hit stays offline. The name is checked
+                        // before, so a taken one doesn't wait out a fetch.
+                        let repo_path = state.resolve_repo(&repo)?.path.clone();
+                        state.resolve_new_workspace(name.as_deref(), &repo, Some(&b))?;
+                        if kommand0_core::needs_fetch(&repo_path, &b) {
+                            let shown = kommand0_core::origin_branch_name(&b).unwrap_or(&b);
+                            eprintln!("Fetching {shown} from origin...");
+                            kommand0_core::ensure_branch_fetched(&repo_path, &b)
+                                .map_err(anyhow::Error::msg)?;
+                        }
                         state.create_workspace_from_branch(name.as_deref(), &repo, &b)?
                     }
                     (None, true) => state.create_workspace_with_options(

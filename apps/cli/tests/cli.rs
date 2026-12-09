@@ -194,6 +194,8 @@ fn workspace_create_from_an_existing_branch() {
         &["workspace", "create", "--repo", repo.to_str().unwrap(), "--branch", "feat/login"],
     );
     assert!(out.status.success(), "create --branch: {}", String::from_utf8_lossy(&out.stderr));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("Fetching"), "a local branch needs no fetch: {err}");
 
     // The workspace adopted feat/login (no fresh fork).
     let status = kmd(&state_dir, &[], &["workspace", "status"]);
@@ -211,6 +213,174 @@ fn workspace_create_from_an_existing_branch() {
         "clear error: {}",
         String::from_utf8_lossy(&bad.stderr)
     );
+}
+
+#[test]
+fn workspace_create_fetches_an_origin_only_branch() {
+    // A branch pushed to origin by someone else (a bot, CI) was never fetched,
+    // so only origin has it: `--branch` must fetch it, not fail "not found".
+    let tmp = tempfile::tempdir().unwrap();
+    let state = setup(tmp.path());
+    let repo = tmp.path().join("repo");
+    // A commit distinct from the clone's HEAD, so the check-out proves it came
+    // from origin.
+    let late = Command::new("git")
+        .args(["-C", repo.to_str().unwrap(), "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "late"])
+        .output()
+        .unwrap();
+    assert!(late.status.success(), "commit-tree: {}", String::from_utf8_lossy(&late.stderr));
+    let late = String::from_utf8_lossy(&late.stdout).trim().to_string();
+    // Typed bare and `origin/`-prefixed: the progress line names origin's
+    // branch either way.
+    for (typed, branch) in [("cat-bot/run-1", "cat-bot/run-1"), ("origin/cat-bot/run-2", "cat-bot/run-2")] {
+        run_git(&repo, &["push", "-q", "origin", &format!("{late}:refs/heads/{branch}")]);
+        run_git(&repo, &["update-ref", "-d", &format!("refs/remotes/origin/{branch}")]);
+        // A local-path origin never asks gh for credentials, and `--branch`
+        // makes no gh call of its own.
+        let gh = tmp.path().join("gh");
+        write_stub(&gh, "#!/bin/sh\necho \"gh must not run\" >&2\nexit 99\n");
+
+        let out = kmd(
+            &state,
+            &[
+                ("KOMMAND0_GH_BIN", gh.to_str().unwrap()),
+                ("GIT_CONFIG_GLOBAL", "/dev/null"),
+                ("GIT_CONFIG_NOSYSTEM", "1"),
+            ],
+            &["workspace", "create", "--repo", repo.to_str().unwrap(), "--branch", typed],
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "create --branch {typed}: {err}");
+        assert!(err.contains(&format!("Fetching {branch} from origin...")), "progress on stderr: {err}");
+        assert!(!err.contains("gh must not run"), "{err}");
+
+        let status = kmd(&state, &[], &["workspace", "status"]);
+        assert!(stdout(&status).contains(branch), "shows the fetched branch: {}", stdout(&status));
+        let tip = Command::new("git")
+            .args(["-C", repo.to_str().unwrap(), "rev-parse", &format!("refs/heads/{branch}")])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&tip.stdout).trim(), late, "checked out origin's commit");
+    }
+}
+
+#[test]
+fn the_gh_credential_helper_is_lent_only_to_a_github_origin() {
+    // gh's helper answers any host but github.com with GH_ENTERPRISE_TOKEN, so
+    // a GitLab origin must not get it. The shim stops every fetch before the
+    // network: only the argv matters.
+    const GHE: &str = "https://ghe.corp.invalid/o/r.git";
+    // (origin url, $GH_HOST, gh's hosts.yml, the host the helper is scoped to)
+    let rows = [
+        ("https://github.com/o/r.git", "", "", Some("github.com")),
+        ("https://gitlab.example.com/o/r.git", "", "", None),
+        (GHE, "", "ghe.corp.invalid:\n    user: me\n", Some("ghe.corp.invalid")),
+        (GHE, "ghe.corp.invalid", "", Some("ghe.corp.invalid")),
+        (GHE, "", "github.com:\n    user: me\n", None),
+    ];
+    for (url, gh_host, hosts_yml, scoped) in rows {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = setup(tmp.path());
+        let repo = tmp.path().join("repo");
+        run_git(&repo, &["remote", "set-url", "origin", url]);
+        let gh = tmp.path().join("gh");
+        write_stub(&gh, "#!/bin/sh\nexit 99\n");
+        let log = tmp.path().join("git.log");
+        let path = git_shim(
+            &tmp.path().join("shim"),
+            &format!(
+                "case \"$*\" in *\" fetch origin \"*) printf '%s\\n' \"$*\" >> \"{}\"; exit 1;; esac",
+                log.display()
+            ),
+        );
+        let gh_config = tmp.path().join("gh-config");
+        std::fs::create_dir_all(&gh_config).unwrap();
+        std::fs::write(gh_config.join("hosts.yml"), hosts_yml).unwrap();
+        let out = kmd(
+            &state,
+            &[
+                ("KOMMAND0_GH_BIN", gh.to_str().unwrap()),
+                ("PATH", &path),
+                ("GH_HOST", gh_host),
+                ("GH_CONFIG_DIR", gh_config.to_str().unwrap()),
+                ("GIT_CONFIG_GLOBAL", "/dev/null"),
+                ("GIT_CONFIG_NOSYSTEM", "1"),
+            ],
+            &["workspace", "create", "--repo", repo.to_str().unwrap(), "--branch", "feat/x"],
+        );
+        assert!(!out.status.success(), "{url}: the shim fails the fetch");
+        let fetch = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(fetch.contains("fetch origin +refs/heads/feat/x:"), "{url}: no fetch logged: {fetch}");
+        match scoped {
+            Some(host) => {
+                let helper = format!("-c credential.https://{host}.helper=!'{}' auth git-credential", gh.display());
+                assert!(fetch.contains(&helper), "{url}: {fetch}");
+            }
+            None => assert!(!fetch.contains("credential."), "{url}: no helper: {fetch}"),
+        }
+    }
+}
+
+#[test]
+fn workspace_create_reports_a_branch_it_cannot_check_out() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = setup(tmp.path());
+    let repo = tmp.path().join("repo");
+    let gh = tmp.path().join("gh");
+    write_stub(&gh, "#!/bin/sh\necho \"gh must not run\" >&2\nexit 99\n");
+    let env = [
+        ("KOMMAND0_GH_BIN", gh.to_str().unwrap()),
+        ("GIT_CONFIG_GLOBAL", "/dev/null"),
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+    ];
+    let before = stdout(&kmd(&state, &[], &["workspace", "status"]));
+    // Another remote's ref is that remote's: never asked of origin.
+    run_git(&repo, &["remote", "add", "upstream", repo.to_str().unwrap()]);
+
+    // (branch, whether it is worth a fetch)
+    for (branch, fetched) in [("ghost", true), ("a..b", false), (".hidden", false), ("upstream/x", false)] {
+        let out = kmd(
+            &state,
+            &env,
+            &["workspace", "create", "--repo", repo.to_str().unwrap(), "--branch", branch],
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{branch}: {err}");
+        assert_eq!(err.contains(&format!("Fetching {branch} from origin")), fetched, "{branch}: {err}");
+        if fetched {
+            assert!(err.contains(&format!("couldn't fetch {branch}")), "{branch}: {err}");
+        } else {
+            assert!(err.contains("branch not found"), "{branch}: {err}");
+        }
+    }
+    let after = stdout(&kmd(&state, &[], &["workspace", "status"]));
+    assert_eq!(after, before, "no workspace was created");
+}
+
+#[test]
+fn workspace_create_checks_the_name_before_fetching() {
+    // A taken name is refused at once, not after waiting out a fetch, and
+    // nothing is fetched for the doomed create.
+    let tmp = tempfile::tempdir().unwrap();
+    let state = setup(tmp.path());
+    let repo = tmp.path().join("repo");
+    let r = repo.to_str().unwrap();
+    let env = [("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1")];
+    let made = kmd(&state, &env, &["workspace", "create", "ws", "--repo", r, "--fork"]);
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    run_git(&repo, &["push", "-q", "origin", "HEAD:refs/heads/late/x"]);
+    run_git(&repo, &["update-ref", "-d", "refs/remotes/origin/late/x"]);
+
+    let out = kmd(&state, &env, &["workspace", "create", "ws", "--repo", r, "--branch", "late/x"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(err.contains("already exists"), "{err}");
+    assert!(!err.contains("Fetching"), "{err}");
+    let fetched = Command::new("git")
+        .args(["-C", r, "show-ref", "--verify", "--quiet", "refs/remotes/origin/late/x"])
+        .status()
+        .unwrap();
+    assert!(!fetched.success(), "nothing fetched for a doomed create");
 }
 
 /// A tracked repo with a real branch `feat` (no matching workspace yet). Returns
@@ -354,11 +524,10 @@ fn workspace_create_from_an_issue() {
 
 #[test]
 fn the_linked_branch_fetch_never_asks_for_credentials() {
-    // A PATH shim records how kommand0 actually invokes git: the fetch carries
-    // gh's credential helper (a private HTTPS origin authenticated only by a
-    // GH_TOKEN fetches with nothing else), and neither git (a terminal or an
-    // askpass helper, which VS Code terminals set) nor ssh may fall back to a
-    // prompt, which off the UI thread would hang past the timeout.
+    // A PATH shim records how kommand0 actually invokes git: neither git (a
+    // terminal or an askpass helper, which VS Code terminals set) nor ssh may
+    // fall back to a prompt, which off the UI thread would hang past the
+    // timeout.
     let tmp = tempfile::tempdir().unwrap();
     let state = setup(tmp.path());
     let repo = tmp.path().join("repo");
@@ -372,8 +541,8 @@ fn the_linked_branch_fetch_never_asks_for_credentials() {
     let path = git_shim(
         &tmp.path().join("shim"),
         &format!(
-            "printf '%s [%s][%s][%s][%s][%s]\\n' \"$*\" \"${{GIT_TERMINAL_PROMPT-UNSET}}\" \
-             \"${{GIT_SSH_COMMAND-UNSET}}\" \"${{GIT_ASKPASS-UNSET}}\" \
+            "printf '%s [%s][%s][%s][%s][%s][%s]\\n' \"$*\" \"${{GIT_TERMINAL_PROMPT-UNSET}}\" \
+             \"${{GIT_SSH_COMMAND-UNSET}}\" \"${{GIT_ASKPASS-UNSET}}\" \"${{GCM_INTERACTIVE-UNSET}}\" \
              \"${{GIT_HTTP_LOW_SPEED_LIMIT-UNSET}}\" \"${{GIT_HTTP_LOW_SPEED_TIME-UNSET}}\" \
              >> \"{}\"",
             log.display()
@@ -402,16 +571,18 @@ fn the_linked_branch_fetch_never_asks_for_credentials() {
         .iter()
         .position(|l| l.contains("fetch origin +refs/heads/123-add-thing:"))
         .unwrap_or_else(|| panic!("no fetch of the linked branch in:\n{recorded}"));
-    assert!(
-        lines[fetch]
-            .contains(&format!("-c credential.helper=!'{}' auth git-credential", gh.display())),
-        "the fetch authenticates through the gh we were told to use: {}",
-        lines[fetch]
-    );
+    // A local-path origin is no GitHub host, so gh lends it nothing (the
+    // GitHub case is `the_gh_credential_helper_is_lent_only_to_a_github_origin`).
+    assert!(!lines[fetch].contains("credential."), "no gh helper: {}", lines[fetch]);
     assert!(
         lines[fetch].contains(&format!("[0][ssh -F /dev/null {SSH_OPTS}][]")),
         "no terminal or askpass prompt, and batch mode and keepalives are appended to the \
          user's ssh command: {}",
+        lines[fetch]
+    );
+    assert!(
+        lines[fetch].contains(&format!("{SSH_OPTS}][][never]")),
+        "nor a Git Credential Manager prompt: {}",
         lines[fetch]
     );
     // Only checkable when the developer's shell doesn't export its own.

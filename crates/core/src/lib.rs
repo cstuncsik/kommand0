@@ -18,7 +18,8 @@ pub use codex::{codex_sessions_dir, latest_codex_rollout};
 pub use config::Config;
 pub use git::{
     BranchStatus, FileDiff, IssueBranch, PrChecks, PrReview, PrState, PrStatus, branch_status,
-    diff_files_vs_default_branch, is_issue_ref, issue_branch, pr_statuses, pr_url,
+    diff_files_vs_default_branch, ensure_branch_fetched, is_issue_ref, issue_branch, needs_fetch,
+    origin_branch_name, pr_statuses, pr_url,
 };
 pub use id::generate_id;
 pub use repo::{RepoEntry, run_git_status};
@@ -1650,7 +1651,8 @@ impl AppState {
 
     /// Create a workspace whose worktree checks out an EXISTING branch (local or
     /// a remote `origin/…` ref) instead of forking a new one. The name defaults
-    /// to a path-safe form of the branch when omitted.
+    /// to a path-safe form of the branch when omitted. Fetches nothing: run
+    /// [`ensure_branch_fetched`] first for a branch that may exist only on origin.
     pub fn create_workspace_from_branch(
         &mut self,
         name: Option<&str>,
@@ -1677,13 +1679,17 @@ impl AppState {
     /// that could escape the dir or trip git's arg parsing (empty/whitespace,
     /// `.`/`..`, a path separator, a leading dash), the two names git refuses
     /// as bare branches (`HEAD`, `@`: `git worktree add -b` would fail and
-    /// silently fall back to the repo root), and a name already in use within
-    /// that repo (names are per-repo; other repos may reuse them).
+    /// silently fall back to the repo root), `HEAD` in any case, accents
+    /// included, since the branch is the accent-stripped name (on a
+    /// case-insensitive filesystem a `head` branch aliases `HEAD`, and every
+    /// later worktree add in the repo then fails "ambiguous"), and a name
+    /// already in use within that repo (names are per-repo; other repos may
+    /// reuse them).
     pub fn validate_new_workspace_name(&self, name: &str, repo_id: &str) -> anyhow::Result<()> {
         if name.trim().is_empty()
             || name == "."
             || name == ".."
-            || name == "HEAD"
+            || worktree::strip_accents(name).eq_ignore_ascii_case("HEAD")
             || name == "@"
             || name.contains('/')
             || name.contains('\\')
@@ -1691,7 +1697,8 @@ impl AppState {
         {
             bail!(
                 "invalid workspace name {name:?}: must not be empty, '.'/'..', \
-                 'HEAD', '@', contain a path separator, or start with '-'"
+                 'HEAD' (in any case, accents ignored), '@', contain a path separator, or start \
+                 with '-'"
             );
         }
         if self.workspaces.iter().any(|w| w.repo_id == repo_id && w.name == name) {

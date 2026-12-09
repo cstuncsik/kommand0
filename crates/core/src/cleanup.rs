@@ -174,7 +174,7 @@ fn merge_target(repo_path: &str, fetch: bool) -> Result<Target, String> {
     let mut refresh_note = None;
     if fetch
         && let Some(b) = &origin_branch
-        && let Err(e) = fetch_origin_branch(repo_path, b, &gh_bin())
+        && let Err(e) = fetch_origin_branch(repo_path, b, &gh_bin(), None)
     {
         // Reported by the caller (TUI log, CLI stderr), not logged here: the
         // CLI's tracing also writes to stderr, so it would print twice.
@@ -1664,6 +1664,15 @@ mod tests {
             let err = cleanup(&repo, &wt, bad).unwrap_err();
             assert!(err.contains("malformed"), "{bad:?} refused as malformed, got: {err}");
         }
+    }
+
+    #[test]
+    fn a_branch_named_head_is_not_malformed() {
+        // Cleanup keeps git's own rule: only the exact `HEAD` is refused.
+        let tmp = TempDir::new().unwrap();
+        init_repo(tmp.path());
+        let refused = refuse_branch_delete(tmp.path().to_str().unwrap(), "head", &[]);
+        assert!(matches!(refused, Ok(())));
     }
 
     #[test]
